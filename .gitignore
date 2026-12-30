@@ -1,0 +1,12 @@
+/target
+web/pkg/
+.DS_Store
+
+# Local demo / test outputs
+demo_psg.edf
+demo_clean.edf
+irb_mapping.csv
+batch_mapping.csv
+audit.json
+raw_psg/
+clean_psg/

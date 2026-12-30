@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/edfshield-core",
+    "crates/edfshield-cli",
+    "crates/edfshield-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["MINNNNNNN9"]
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "z"
+strip = true

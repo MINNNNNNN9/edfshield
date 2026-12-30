@@ -1,0 +1,16 @@
+[package]
+name = "edfshield-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Zero-upload CLI for EDF/EDF+ de-identification, TAL PII scanning, and Signal QC"
+
+[[bin]]
+name = "edfshield"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+edfshield-core = { path = "../edfshield-core" }
+serde_json = "1.0"

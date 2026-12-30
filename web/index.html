@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EDFShield — 零上傳 EDF/EDF+ 去識別化與訊號品管</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>EDFShield</h1>
+      <p class="subtitle">100% 本機離線 WebAssembly — 檔案絕不離開院內電腦</p>
+    </div>
+    <button id="btn-demo" class="btn primary">載入示範 PSG</button>
+  </header>
+
+  <main class="container">
+    <section id="dropzone" class="card dropzone">
+      <p>拖放 <code>.edf</code> 檔案到此處，或點擊選擇檔案</p>
+      <input id="file-input" type="file" accept=".edf,.EDF" hidden />
+    </section>
+
+    <section class="card controls">
+      <div class="field">
+        <label for="subject-code">受試者代號 (Subject Code)</label>
+        <input id="subject-code" type="text" value="TW-SLEEP-001" />
+      </div>
+      <div class="field">
+        <label for="extra-terms">額外遮蔽關鍵字（逗號分隔）</label>
+        <input id="extra-terms" type="text" value="陳小明" />
+      </div>
+      <div class="field">
+        <label for="date-shift">日期平移天數（選填，如 -365）</label>
+        <input id="date-shift" type="number" placeholder="-365" />
+      </div>
+      <div class="actions">
+        <button id="btn-deid" class="btn primary" disabled>執行去識別化</button>
+        <button id="btn-dl-edf" class="btn" disabled>下載去識別 .edf</button>
+        <button id="btn-dl-csv" class="btn" disabled>下載 IRB CSV</button>
+        <button id="btn-dl-json" class="btn" disabled>下載 Audit JSON</button>
+      </div>
+    </section>
+
+    <section class="grid">
+      <div class="card">
+        <h2>標頭比對 (Header Diff) &amp; TAL 個資掃描</h2>
+        <pre id="header-diff">尚未載入檔案</pre>
+      </div>
+      <div class="card">
+        <h2>訊號品管 (Signal QC)</h2>
+        <div id="qc-table">尚未載入檔案</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="wave-header">
+        <h2>多頻道波形預覽 (30 秒 Epoch)</h2>
+        <div class="wave-nav">
+          <button id="btn-prev" class="btn" disabled>◀ 上 30 秒</button>
+          <span id="epoch-label">0s – 30s</span>
+          <button id="btn-next" class="btn" disabled>下 30 秒 ▶</button>
+        </div>
+      </div>
+      <canvas id="wave-canvas" width="1100" height="420"></canvas>
+    </section>
+  </main>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
