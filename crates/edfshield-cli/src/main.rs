@@ -5,8 +5,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use edfshield_core::{
-    deidentify_stream, format_audit_csv, generate_demo_psg, inspect_stream, parse_audit_csv,
-    verify_stream, AuditCsvEntry, DeidConfig, DeidReport, QcStatus, VerifyConfig,
+    deidentify_stream, format_audit_csv, generate_demo_psg, inspect_stream_with_thresholds,
+    parse_audit_csv, verify_stream, AuditCsvEntry, DeidConfig, DeidReport, QcStatus, QcThresholds,
+    VerifyConfig,
 };
 
 #[derive(Parser)]
@@ -32,6 +33,18 @@ enum Commands {
         input: PathBuf,
         #[arg(long, value_delimiter = ',')]
         extra_terms: Vec<String>,
+        #[arg(long)]
+        flatline_warn: Option<f64>,
+        #[arg(long)]
+        flatline_fail: Option<f64>,
+        #[arg(long)]
+        clipping_warn: Option<f64>,
+        #[arg(long)]
+        clipping_fail: Option<f64>,
+        #[arg(long)]
+        mains_warn: Option<f64>,
+        #[arg(long)]
+        mains_fail: Option<f64>,
         #[arg(long)]
         json: bool,
     },
@@ -82,8 +95,35 @@ fn main() -> ExitCode {
         Commands::Inspect {
             input,
             extra_terms,
+            flatline_warn,
+            flatline_fail,
+            clipping_warn,
+            clipping_fail,
+            mains_warn,
+            mains_fail,
             json,
-        } => run_inspect(&input, &extra_terms, json).map(|()| true),
+        } => {
+            let mut thresholds = QcThresholds::default();
+            if let Some(v) = flatline_warn {
+                thresholds.flatline_warn = v;
+            }
+            if let Some(v) = flatline_fail {
+                thresholds.flatline_fail = v;
+            }
+            if let Some(v) = clipping_warn {
+                thresholds.clipping_warn = v;
+            }
+            if let Some(v) = clipping_fail {
+                thresholds.clipping_fail = v;
+            }
+            if let Some(v) = mains_warn {
+                thresholds.mains_noise_warn = v;
+            }
+            if let Some(v) = mains_fail {
+                thresholds.mains_noise_fail = v;
+            }
+            run_inspect(&input, &extra_terms, thresholds, json).map(|()| true)
+        }
         Commands::Deid {
             input,
             output,
@@ -179,10 +219,11 @@ fn run_demo(output: &Path) -> Result<(), Box<dyn std::error::Error>> {
 fn run_inspect(
     input: &Path,
     extra_terms: &[String],
+    thresholds: QcThresholds,
     as_json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let file = File::open(input)?;
-    let report = inspect_stream(BufReader::new(file), extra_terms)?;
+    let report = inspect_stream_with_thresholds(BufReader::new(file), extra_terms, thresholds)?;
 
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -225,16 +266,24 @@ fn run_inspect(
         format_qc_status(report.qc.overall_status)
     );
     println!(
-        "{:<16} {:>8} {:>10} {:>10} {:>8}",
-        "Channel", "Rate(Hz)", "Flatline%", "Clipping%", "Status"
+        "{:<16} {:>8} {:>10} {:>10} {:>8} {:>8} {:>8}",
+        "Channel", "Rate(Hz)", "Flatline%", "Clipping%", "50Hz%", "60Hz%", "Status"
     );
     for ch in &report.qc.channels {
+        let m50 = ch
+            .mains_50hz_ratio
+            .map_or_else(|| "N/A".to_string(), |r| format!("{:.1}%", r * 100.0));
+        let m60 = ch
+            .mains_60hz_ratio
+            .map_or_else(|| "N/A".to_string(), |r| format!("{:.1}%", r * 100.0));
         println!(
-            "{:<16} {:>8.1} {:>9.2}% {:>9.2}% {:>8}",
+            "{:<16} {:>8.1} {:>9.2}% {:>9.2}% {:>8} {:>8} {:>8}",
             ch.label,
             ch.sample_rate_hz,
             ch.flatline_ratio * 100.0,
             ch.clipping_ratio * 100.0,
+            m50,
+            m60,
             format_qc_status(ch.status)
         );
     }
@@ -262,6 +311,7 @@ fn run_single_deid(
         extra_terms: extra_terms.to_vec(),
         date_shift_days: date_shift,
         keep_start_time,
+        ..Default::default()
     };
 
     let reader = BufReader::new(File::open(input)?);
@@ -345,6 +395,7 @@ fn run_batch_deid(
             extra_terms: extra_terms.to_vec(),
             date_shift_days: date_shift,
             keep_start_time,
+            ..Default::default()
         };
         let reader = BufReader::new(File::open(src_path)?);
         let writer = BufWriter::new(File::create(&dst_path)?);

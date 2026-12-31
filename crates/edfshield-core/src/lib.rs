@@ -11,12 +11,13 @@ pub mod waveform;
 
 pub use date::CivilDate;
 pub use deid::{
-    deidentify_stream, format_audit_csv, inspect_stream, DeidConfig, DeidReport, InspectReport,
+    deidentify_stream, format_audit_csv, inspect_stream, inspect_stream_with_thresholds,
+    DeidConfig, DeidReport, InspectReport,
 };
 pub use error::{EdfError, Result};
 pub use header::{EdfHeader, SignalHeader};
 pub use pii::{PiiCategory, PiiMatch, PiiScanner};
-pub use qc::{ChannelQc, QcStatus, SignalQcReport};
+pub use qc::{ChannelQc, QcStatus, QcThresholds, SignalQcReport};
 pub use synthetic::generate_demo_psg;
 pub use tal::{encode_tal_slot, process_tal_slot, TalFinding};
 pub use verify::{
@@ -48,6 +49,7 @@ mod tests {
             extra_terms: vec!["陳小明".into()],
             date_shift_days: Some(-365),
             keep_start_time: false,
+            ..Default::default()
         };
         let mut clean_edf = Vec::new();
         let report = deidentify_stream(Cursor::new(&raw_edf), &mut clean_edf, &cfg).unwrap();
