@@ -1,19 +1,61 @@
-import init, {
-  demo_psg_bytes,
-  inspect_edf,
-  deidentify_edf,
-  waveform_epoch,
-} from "./pkg/edfshield_wasm.js";
+import { createZipBlob } from "./zip.js";
 
 const CHANNEL_COLORS = ["#38bdf8", "#a78bfa", "#f43f5e", "#34d399", "#fbbf24", "#fb7185"];
+const DEFAULT_QC_THRESHOLDS = {
+  flatline_warn: 0.03,
+  flatline_fail: 0.15,
+  clipping_warn: 0.01,
+  clipping_fail: 0.05,
+  mains_noise_warn: 0.15,
+  mains_noise_fail: 0.35,
+};
 
 let fileQueue = [];
 let activeIdx = -1;
 let epochStart = 0;
 let epochDuration = 30;
 let hiddenChannels = new Set();
+let customPiiRules = { extra_terms: [], custom_regexes: [], sourceName: null };
+let isBusy = false;
+let waveformReqSeq = 0;
 
 const $ = (id) => document.getElementById(id);
+
+class WasmWorkerClient {
+  constructor() {
+    this.worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+    this.nextId = 1;
+    this.pending = new Map();
+    this.worker.addEventListener("message", (event) => {
+      const { id, ok, result, error } = event.data || {};
+      const entry = this.pending.get(id);
+      if (!entry) return;
+      this.pending.delete(id);
+      if (ok) {
+        entry.resolve(result);
+      } else {
+        entry.reject(new Error(error || "Worker error"));
+      }
+    });
+    this.worker.addEventListener("error", (err) => {
+      const msg = err.message || "Web Worker 載入失敗";
+      for (const [, entry] of this.pending) {
+        entry.reject(new Error(msg));
+      }
+      this.pending.clear();
+    });
+  }
+
+  call(cmd, payload = {}) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.worker.postMessage({ id, cmd, payload });
+    });
+  }
+}
+
+let wasmClient = null;
 
 function escapeHtml(str) {
   return String(str)
@@ -34,8 +76,71 @@ function deriveBatchSubjectCode(baseInput, index, total) {
   return `${prefix}-${String(index + 1).padStart(3, "0")}`;
 }
 
+function parsePctInput(id, fallbackRatio) {
+  const raw = Number.parseFloat($(id).value);
+  if (!Number.isFinite(raw)) return fallbackRatio;
+  return Math.min(1, Math.max(0, raw / 100));
+}
+
+function getQcThresholds() {
+  return {
+    flatline_warn: parsePctInput("qc-flatline-warn", DEFAULT_QC_THRESHOLDS.flatline_warn),
+    flatline_fail: parsePctInput("qc-flatline-fail", DEFAULT_QC_THRESHOLDS.flatline_fail),
+    clipping_warn: parsePctInput("qc-clipping-warn", DEFAULT_QC_THRESHOLDS.clipping_warn),
+    clipping_fail: parsePctInput("qc-clipping-fail", DEFAULT_QC_THRESHOLDS.clipping_fail),
+    mains_noise_warn: parsePctInput("qc-mains-warn", DEFAULT_QC_THRESHOLDS.mains_noise_warn),
+    mains_noise_fail: parsePctInput("qc-mains-fail", DEFAULT_QC_THRESHOLDS.mains_noise_fail),
+  };
+}
+
+function getMergedExtraTerms() {
+  const inputTerms = ($("extra-terms").value || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return Array.from(new Set([...inputTerms, ...(customPiiRules.extra_terms || [])]));
+}
+
+function getInspectOptionsJson() {
+  return JSON.stringify({
+    extra_terms: getMergedExtraTerms(),
+    custom_regexes: customPiiRules.custom_regexes || [],
+    qc_thresholds: getQcThresholds(),
+  });
+}
+
+function setProgress(text, pct) {
+  const bar = $("progress-bar");
+  if (!text) {
+    bar.classList.add("hidden");
+    return;
+  }
+  bar.classList.remove("hidden");
+  $("progress-text").textContent = text;
+  const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+  $("progress-pct").textContent = `${clamped}%`;
+  $("progress-fill").style.width = `${clamped}%`;
+}
+
+async function runBusyTask(label, fn) {
+  if (isBusy) return;
+  isBusy = true;
+  setProgress(label, 5);
+  renderActionStates();
+  try {
+    await fn();
+  } catch (err) {
+    $("header-diff").textContent = `處理發生錯誤：${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    isBusy = false;
+    setProgress(null, 0);
+    renderActionStates();
+  }
+}
+
 async function boot() {
-  await init();
+  wasmClient = new WasmWorkerClient();
+  await wasmClient.call("init");
 
   const dropzone = $("dropzone");
   const fileInput = $("file-input");
@@ -59,23 +164,118 @@ async function boot() {
     }
   });
 
-  $("btn-demo").addEventListener("click", () => {
-    const bytes = demo_psg_bytes();
-    loadRawEntries([{ name: "demo_psg.edf", bytes }]);
+  $("btn-demo").addEventListener("click", async () => {
+    await runBusyTask("正在產生示範 PSG (EDF+)...", async () => {
+      const { bytes } = await wasmClient.call("demo_psg");
+      await loadRawEntries([{ name: "demo_psg.edf", bytes }]);
+    });
   });
 
-  $("btn-deid").addEventListener("click", () => {
+  $("btn-demo-bdf").addEventListener("click", async () => {
+    await runBusyTask("正在產生示範 BioSemi BDF+...", async () => {
+      const { bytes } = await wasmClient.call("demo_bdf");
+      $("subject-code").value = "TW-EEG-001";
+      $("extra-terms").value = "林美玲";
+      await loadRawEntries([{ name: "demo_eeg.bdf", bytes }]);
+    });
+  });
+
+  $("pii-rules-input").addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      customPiiRules = {
+        extra_terms: Array.isArray(parsed.extra_terms) ? parsed.extra_terms.map(String) : [],
+        custom_regexes: Array.isArray(parsed.custom_regexes) ? parsed.custom_regexes : [],
+        sourceName: file.name,
+      };
+      $("pii-rules-status").textContent = `已載入 ${file.name}（${customPiiRules.extra_terms.length} 關鍵字、${customPiiRules.custom_regexes.length} Regex）`;
+      $("btn-clear-rules").disabled = false;
+    } catch (err) {
+      $("pii-rules-status").textContent = `規則檔解析失敗：${err instanceof Error ? err.message : String(err)}`;
+    }
+  });
+
+  $("btn-clear-rules").addEventListener("click", () => {
+    customPiiRules = { extra_terms: [], custom_regexes: [], sourceName: null };
+    $("pii-rules-input").value = "";
+    $("pii-rules-status").textContent = "尚未載入自訂規則檔";
+    $("btn-clear-rules").disabled = true;
+  });
+
+  $("btn-reset-qc").addEventListener("click", () => {
+    $("qc-flatline-warn").value = "3";
+    $("qc-flatline-fail").value = "15";
+    $("qc-clipping-warn").value = "1";
+    $("qc-clipping-fail").value = "5";
+    $("qc-mains-warn").value = "15";
+    $("qc-mains-fail").value = "35";
+  });
+
+  $("btn-recheck").addEventListener("click", async () => {
+    if (fileQueue.length === 0) return;
+    await runBusyTask("正在以新設定重新掃描...", async () => {
+      const optionsJson = getInspectOptionsJson();
+      for (let i = 0; i < fileQueue.length; i++) {
+        setProgress(`正在重新掃描 (${i + 1}/${fileQueue.length})：${fileQueue[i].name}`, ((i + 1) / fileQueue.length) * 100);
+        const { report } = await wasmClient.call("inspect", {
+          bytes: fileQueue[i].bytes,
+          optionsJson,
+        });
+        fileQueue[i].inspectReport = report;
+      }
+      await renderAll();
+    });
+  });
+
+  $("btn-deid").addEventListener("click", async () => {
     const item = getActiveItem();
     if (!item) return;
-    deidentifyItem(activeIdx);
-    renderAll();
+    await runBusyTask(`正在去識別化：${item.name}`, async () => {
+      await deidentifyItem(activeIdx);
+      setProgress(`正在自動執行零殘留驗證：${item.name}`, 85);
+      await verifyItem(activeIdx);
+      await renderAll();
+    });
   });
 
-  $("btn-deid-all").addEventListener("click", () => {
-    for (let i = 0; i < fileQueue.length; i++) {
-      deidentifyItem(i);
-    }
-    renderAll();
+  $("btn-verify").addEventListener("click", async () => {
+    const item = getActiveItem();
+    if (!item) return;
+    await runBusyTask(`正在執行零殘留驗證：${item.name}`, async () => {
+      await verifyItem(activeIdx);
+      await renderAll();
+    });
+  });
+
+  $("btn-deid-all").addEventListener("click", async () => {
+    if (fileQueue.length === 0) return;
+    await runBusyTask("正在批次去識別化...", async () => {
+      for (let i = 0; i < fileQueue.length; i++) {
+        setProgress(
+          `正在批次去識別化 (${i + 1}/${fileQueue.length})：${fileQueue[i].name}`,
+          ((i + 0.5) / fileQueue.length) * 100
+        );
+        await deidentifyItem(i);
+        await verifyItem(i);
+      }
+      await renderAll();
+    });
+  });
+
+  $("btn-verify-all").addEventListener("click", async () => {
+    if (fileQueue.length === 0) return;
+    await runBusyTask("正在批次執行零殘留驗證...", async () => {
+      for (let i = 0; i < fileQueue.length; i++) {
+        setProgress(
+          `正在驗證 (${i + 1}/${fileQueue.length})：${fileQueue[i].name}`,
+          ((i + 1) / fileQueue.length) * 100
+        );
+        await verifyItem(i);
+      }
+      await renderAll();
+    });
   });
 
   $("btn-dl-edf").addEventListener("click", () => {
@@ -87,21 +287,45 @@ async function boot() {
   $("btn-dl-csv").addEventListener("click", () => {
     const item = getActiveItem();
     if (!item || !item.deidOutput) return;
-    downloadBlob(new Blob([item.deidOutput.audit_csv], { type: "text/csv" }), "irb_mapping.csv");
+    downloadBlob(new Blob([item.deidOutput.auditCsv], { type: "text/csv" }), "irb_mapping.csv");
   });
 
   $("btn-dl-batch-csv").addEventListener("click", () => {
     const processed = fileQueue.filter((it) => it.deidOutput);
     if (processed.length === 0) return;
-    const merged = mergeAuditCsvs(processed.map((it) => it.deidOutput.audit_csv));
+    const merged = mergeAuditCsvs(processed.map((it) => it.deidOutput.auditCsv));
     downloadBlob(new Blob([merged], { type: "text/csv" }), "batch_irb_mapping.csv");
+  });
+
+  $("btn-dl-batch-zip").addEventListener("click", () => {
+    const processed = fileQueue.filter((it) => it.deidOutput);
+    if (processed.length === 0) return;
+    const entries = [];
+    const seenNames = new Map();
+    for (const it of processed) {
+      const baseName = it.deidOutput.outputFilename || `${it.subjectCode}.edf`;
+      const count = (seenNames.get(baseName) || 0) + 1;
+      seenNames.set(baseName, count);
+      const uniqueName =
+        count === 1 ? baseName : baseName.replace(/(\.[^.]+)$/, `_${count}$1`);
+      entries.push({ name: uniqueName, data: it.deidOutput.edfBytes });
+    }
+    const mergedCsv = mergeAuditCsvs(processed.map((it) => it.deidOutput.auditCsv));
+    entries.push({ name: "batch_irb_mapping.csv", data: mergedCsv });
+    const auditReports = processed.map((it) => it.deidReport);
+    entries.push({
+      name: "batch_audit.json",
+      data: JSON.stringify(auditReports, null, 2),
+    });
+    const zipBlob = createZipBlob(entries);
+    downloadBlob(zipBlob, "edfshield_batch.zip");
   });
 
   $("btn-dl-json").addEventListener("click", () => {
     const item = getActiveItem();
     if (!item || !item.deidOutput) return;
     downloadBlob(
-      new Blob([item.deidOutput.report_json], { type: "application/json" }),
+      new Blob([item.deidOutput.reportJson], { type: "application/json" }),
       `${item.subjectCode}_audit.json`
     );
   });
@@ -128,35 +352,49 @@ async function boot() {
 }
 
 async function loadFiles(files) {
-  const entries = [];
-  for (const file of files) {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    entries.push({ name: file.name, bytes });
-  }
-  loadRawEntries(entries);
+  await runBusyTask(`正在讀取 ${files.length} 個檔案...`, async () => {
+    const entries = [];
+    for (let i = 0; i < files.length; i++) {
+      setProgress(`正在讀取 (${i + 1}/${files.length})：${files[i].name}`, ((i + 1) / files.length) * 35);
+      const bytes = new Uint8Array(await files[i].arrayBuffer());
+      entries.push({ name: files[i].name, bytes });
+    }
+    await loadRawEntries(entries);
+  });
 }
 
-function loadRawEntries(entries) {
-  const extra = $("extra-terms").value || "";
+async function loadRawEntries(entries) {
+  const optionsJson = getInspectOptionsJson();
   const baseCode = $("subject-code").value;
-  fileQueue = entries.map((entry, idx) => {
-    const report = JSON.parse(inspect_edf(entry.bytes, extra));
-    return {
-      name: entry.name,
-      bytes: entry.bytes,
-      subjectCode: deriveBatchSubjectCode(baseCode, idx, entries.length),
+  const nextQueue = [];
+  for (let i = 0; i < entries.length; i++) {
+    setProgress(
+      `正在掃描 (${i + 1}/${entries.length})：${entries[i].name}`,
+      35 + ((i + 1) / entries.length) * 65
+    );
+    const { report } = await wasmClient.call("inspect", {
+      bytes: entries[i].bytes,
+      optionsJson,
+    });
+    nextQueue.push({
+      name: entries[i].name,
+      bytes: entries[i].bytes,
+      subjectCode: deriveBatchSubjectCode(baseCode, i, entries.length),
       inspectReport: report,
       deidOutput: null,
       deidReport: null,
-    };
-  });
+      verifyReport: null,
+      verifyTarget: null,
+    });
+  }
+  fileQueue = nextQueue;
   activeIdx = fileQueue.length > 0 ? 0 : -1;
   epochStart = 0;
   hiddenChannels = new Set();
-  renderAll();
+  await renderAll();
 }
 
-function deidentifyItem(index) {
+async function deidentifyItem(index) {
   const item = fileQueue[index];
   if (!item) return;
 
@@ -169,38 +407,84 @@ function deidentifyItem(index) {
   const shiftRaw = $("date-shift").value.trim();
   const cfg = {
     subject_code: item.subjectCode,
-    extra_terms: ($("extra-terms").value || "")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean),
+    extra_terms: getMergedExtraTerms(),
+    custom_regexes: customPiiRules.custom_regexes || [],
     date_shift_days: shiftRaw ? Number.parseInt(shiftRaw, 10) : null,
     keep_start_time: false,
+    qc_thresholds: getQcThresholds(),
   };
 
-  item.deidOutput = deidentify_edf(item.bytes, item.name, JSON.stringify(cfg));
-  item.deidReport = JSON.parse(item.deidOutput.report_json);
+  const result = await wasmClient.call("deidentify", {
+    bytes: item.bytes,
+    sourceFilename: item.name,
+    configJson: JSON.stringify(cfg),
+  });
+  item.deidOutput = result;
+  item.deidReport = JSON.parse(result.reportJson);
+  item.verifyReport = null;
+  item.verifyTarget = null;
 }
 
-function renderAll() {
+async function verifyItem(index) {
+  const item = fileQueue[index];
+  if (!item) return;
+
+  const useDeid = Boolean(item.deidOutput);
+  const targetBytes = useDeid ? item.deidOutput.edfBytes : item.bytes;
+  const cfg = {
+    extra_terms: getMergedExtraTerms(),
+    expected_sha256: useDeid ? item.deidReport.output_sha256 : null,
+    expected_subject_code: useDeid ? item.subjectCode : null,
+    allow_non_zero_start_time: false,
+  };
+
+  const { report } = await wasmClient.call("verify", {
+    bytes: targetBytes,
+    configJson: JSON.stringify(cfg),
+  });
+  item.verifyReport = report;
+  item.verifyTarget = useDeid ? "去識別化輸出檔" : "原始載入檔";
+}
+
+function renderActionStates() {
+  const item = getActiveItem();
+  const hasAny = fileQueue.length > 0;
+  const hasProcessed = fileQueue.some((it) => it.deidOutput);
+
+  $("btn-demo").disabled = isBusy;
+  $("btn-demo-bdf").disabled = isBusy;
+  $("btn-recheck").disabled = isBusy || !hasAny;
+  $("btn-deid").disabled = isBusy || !item;
+  $("btn-verify").disabled = isBusy || !item;
+  $("btn-dl-edf").disabled = isBusy || !item?.deidOutput;
+  $("btn-dl-csv").disabled = isBusy || !item?.deidOutput;
+  $("btn-dl-json").disabled = isBusy || !item?.deidOutput;
+  $("btn-deid-all").disabled = isBusy || !hasAny;
+  $("btn-verify-all").disabled = isBusy || !hasAny;
+  $("btn-dl-batch-csv").disabled = isBusy || !hasProcessed;
+  $("btn-dl-batch-zip").disabled = isBusy || !hasProcessed;
+}
+
+async function renderAll() {
   const item = getActiveItem();
   renderBatchQueue();
+  renderActionStates();
 
   if (!item) {
     $("header-diff").textContent = "尚未載入檔案";
     $("qc-table").textContent = "尚未載入檔案";
     $("tal-table").textContent = "尚未載入檔案";
     $("tal-count").textContent = "0";
-    $("btn-deid").disabled = true;
-    $("btn-dl-edf").disabled = true;
-    $("btn-dl-csv").disabled = true;
-    $("btn-dl-json").disabled = true;
+    $("verify-section").classList.add("hidden");
     return;
   }
 
   const report = item.inspectReport;
+  const fmtLabel = `${report.header.format === "BDF" ? "BDF" : "EDF"}${report.header.is_edf_plus ? "+" : ""}`;
   if (item.deidReport) {
     const rep = item.deidReport;
     $("header-diff").textContent = [
+      `Format             : ${fmtLabel} -> ${item.deidOutput.outputFilename}`,
       `[BEFORE] Patient   : ${rep.original_header.patient_id}`,
       `[AFTER ] Patient   : ${rep.scrubbed_header.patient_id}`,
       `[BEFORE] Recording : ${rep.original_header.recording_id}`,
@@ -212,7 +496,7 @@ function renderAll() {
     ].join("\n");
   } else {
     $("header-diff").textContent = [
-      `File        : ${item.name} (${report.total_bytes.toLocaleString()} bytes)`,
+      `File        : ${item.name} (${fmtLabel}, ${report.total_bytes.toLocaleString()} bytes)`,
       `SHA-256     : ${report.input_sha256.slice(0, 16)}...`,
       `Patient ID  : ${report.header.patient_id}`,
       `Recording ID: ${report.header.recording_id}`,
@@ -221,15 +505,50 @@ function renderAll() {
     ].join("\n");
   }
 
-  $("btn-deid").disabled = false;
-  $("btn-dl-edf").disabled = !item.deidOutput;
-  $("btn-dl-csv").disabled = !item.deidOutput;
-  $("btn-dl-json").disabled = !item.deidOutput;
-
+  renderVerifyPanel(item);
   renderQcTable(report.qc);
   renderTalFindings(report.tal_findings || [], report.header.record_duration || 1.0);
   renderChannelToggles(report.qc.channels || []);
-  renderWaveform();
+  await renderWaveform();
+}
+
+function renderVerifyPanel(item) {
+  const section = $("verify-section");
+  if (!item.verifyReport) {
+    section.classList.add("hidden");
+    return;
+  }
+  section.classList.remove("hidden");
+  const vr = item.verifyReport;
+  $("verify-target-hint").textContent = `檢驗對象：${item.verifyTarget || ""}`;
+  const statusBadge = vr.passed
+    ? '<span class="badge PASS">PASS 零殘留通過</span>'
+    : '<span class="badge FAIL">FAIL 發現異常</span>';
+
+  let issuesHtml = '<p class="hint">標頭格式、TAL 零殘留與 SHA-256 完整性皆通過驗證。</p>';
+  if (vr.issues && vr.issues.length > 0) {
+    const rows = vr.issues
+      .map(
+        (iss) => `<tr>
+          <td><span class="badge FAIL">${escapeHtml(iss.kind)}</span></td>
+          <td><code>${escapeHtml(iss.field)}</code></td>
+          <td>${escapeHtml(iss.message)}</td>
+        </tr>`
+      )
+      .join("");
+    issuesHtml = `<table>
+      <thead><tr><th>類型</th><th>欄位</th><th>說明</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>`;
+  }
+
+  $("verify-result").innerHTML = `
+    <div class="verify-summary">
+      ${statusBadge}
+      <span>TAL 殘留數：<strong>${vr.tal_findings_total}</strong></span>
+      <span>SHA-256：<code>${escapeHtml(vr.sha256.slice(0, 16))}...</code></span>
+    </div>
+    ${issuesHtml}`;
 }
 
 function renderBatchQueue() {
@@ -240,13 +559,16 @@ function renderBatchQueue() {
   }
   section.classList.remove("hidden");
   $("batch-count").textContent = String(fileQueue.length);
-  $("btn-deid-all").disabled = fileQueue.length === 0;
-  $("btn-dl-batch-csv").disabled = !fileQueue.some((it) => it.deidOutput);
 
   const rows = fileQueue
     .map((it, idx) => {
       const qcStatus = it.inspectReport.qc.overall_status;
       const done = Boolean(it.deidOutput);
+      const verifyCell = it.verifyReport
+        ? it.verifyReport.passed
+          ? '<span class="badge PASS">PASS</span>'
+          : '<span class="badge FAIL">FAIL</span>'
+        : '<span class="hint">—</span>';
       const cls = idx === activeIdx ? "clickable active-row" : "clickable";
       return `<tr class="${cls}" data-idx="${idx}">
         <td>${escapeHtml(it.name)}</td>
@@ -254,6 +576,7 @@ function renderBatchQueue() {
         <td>${it.inspectReport.tal_findings_total}</td>
         <td><span class="badge ${qcStatus}">${qcStatus}</span></td>
         <td>${done ? '<span class="badge PASS">已完成</span>' : "待處理"}</td>
+        <td>${verifyCell}</td>
         <td>${
           done
             ? `<button class="btn small" data-dl-idx="${idx}">下載</button>`
@@ -265,7 +588,7 @@ function renderBatchQueue() {
 
   $("batch-table").innerHTML = `
     <table>
-      <thead><tr><th>檔案名稱</th><th>受試者代號</th><th>TAL 個資數</th><th>QC</th><th>狀態</th><th>操作</th></tr></thead>
+      <thead><tr><th>檔案名稱</th><th>受試者代號</th><th>TAL 個資數</th><th>QC</th><th>去識別</th><th>驗證</th><th>操作</th></tr></thead>
       <tbody>${rows}</tbody>
     </table>`;
 
@@ -314,7 +637,7 @@ function renderQcTable(qc) {
 function renderTalFindings(findings, recordDuration) {
   $("tal-count").textContent = String(findings.length);
   if (findings.length === 0) {
-    $("tal-table").innerHTML = "<p class=\"hint\">未偵測到 TAL 軌道個資。</p>";
+    $("tal-table").innerHTML = '<p class="hint">未偵測到 TAL 軌道個資。</p>';
     return;
   }
   const rows = findings
@@ -340,7 +663,13 @@ function renderTalFindings(findings, recordDuration) {
       const sec = Number.parseFloat(btn.dataset.jumpSec) || 0;
       const item = getActiveItem();
       const totalDur = item?.inspectReport?.qc?.duration_seconds || 60;
-      epochStart = Math.max(0, Math.min(Math.max(0, totalDur - epochDuration), Math.floor(sec / epochDuration) * epochDuration));
+      epochStart = Math.max(
+        0,
+        Math.min(
+          Math.max(0, totalDur - epochDuration),
+          Math.floor(sec / epochDuration) * epochDuration
+        )
+      );
       renderWaveform();
     });
   });
@@ -373,14 +702,22 @@ function renderChannelToggles(channels) {
   });
 }
 
-function renderWaveform() {
+async function renderWaveform() {
   const item = getActiveItem();
   if (!item) return;
 
+  const seq = ++waveformReqSeq;
   const totalDur = item.inspectReport.qc.duration_seconds || 60;
   const canvas = $("wave-canvas");
   const ctx = canvas.getContext("2d");
-  const epoch = JSON.parse(waveform_epoch(item.bytes, epochStart, epochDuration, 550));
+
+  const { epoch } = await wasmClient.call("waveform", {
+    bytes: item.bytes,
+    startSec: epochStart,
+    durationSec: epochDuration,
+    targetBins: 550,
+  });
+  if (seq !== waveformReqSeq) return;
 
   $("epoch-label").textContent = `${epoch.start_sec.toFixed(0)}s – ${(epoch.start_sec + epoch.duration_sec).toFixed(0)}s`;
   $("btn-prev").disabled = epochStart <= 0;
@@ -442,7 +779,6 @@ function renderWaveform() {
     ctx.stroke();
   });
 
-  // Overlay TAL PII event markers within the visible epoch window
   if ($("chk-tal-overlay").checked) {
     const findings = item.inspectReport.tal_findings || [];
     const recDur = item.inspectReport.header.record_duration || 1.0;
@@ -489,10 +825,12 @@ function mergeAuditCsvs(csvList) {
 }
 
 function downloadItemEdf(item) {
-  const ext = item.name.toLowerCase().endsWith(".bdf") ? "bdf" : "edf";
+  const fallbackExt = item.name.toLowerCase().endsWith(".bdf") ? "bdf" : "edf";
+  const filename =
+    item.deidOutput.outputFilename || `${item.subjectCode || "clean"}.${fallbackExt}`;
   downloadBlob(
-    new Blob([item.deidOutput.edf_bytes], { type: "application/octet-stream" }),
-    `${item.subjectCode || "clean"}.${ext}`
+    new Blob([item.deidOutput.edfBytes], { type: "application/octet-stream" }),
+    filename
   );
 }
 
