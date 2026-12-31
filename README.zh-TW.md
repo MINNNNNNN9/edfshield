@@ -46,6 +46,9 @@ cargo run -p edfshield-cli -- deid ./raw_psg/ -o ./clean_psg/ \
 
 ## 快速上手（瀏覽器 WASM 離線版）
 
+- **線上零上傳版（GitHub Pages）**：載入後即可斷網 100% 本機離線執行，支援多檔拖放批次去識別、合併 IRB CSV 下載、TAL 個資明細跳轉波形、頻道開關與 10s/30s/60s Epoch 切換。
+- **本機自行建置**：
+
 ```bash
 # 需先安裝 wasm-pack：cargo install wasm-pack
 ./scripts/build-web.sh

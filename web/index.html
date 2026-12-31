@@ -17,13 +17,13 @@
 
   <main class="container">
     <section id="dropzone" class="card dropzone">
-      <p>拖放 <code>.edf</code> / <code>.bdf</code> 檔案到此處，或點擊選擇檔案</p>
-      <input id="file-input" type="file" accept=".edf,.EDF,.bdf,.BDF" hidden />
+      <p>拖放一個或多個 <code>.edf</code> / <code>.bdf</code> 檔案到此處，或點擊選擇檔案（支援批次處理）</p>
+      <input id="file-input" type="file" accept=".edf,.EDF,.bdf,.BDF" multiple hidden />
     </section>
 
     <section class="card controls">
       <div class="field">
-        <label for="subject-code">受試者代號 (Subject Code)</label>
+        <label for="subject-code">受試者代號 / 批次前綴 (Subject Code)</label>
         <input id="subject-code" type="text" value="TW-SLEEP-001" />
       </div>
       <div class="field">
@@ -36,15 +36,26 @@
       </div>
       <div class="actions">
         <button id="btn-deid" class="btn primary" disabled>執行去識別化</button>
-        <button id="btn-dl-edf" class="btn" disabled>下載去識別 .edf</button>
+        <button id="btn-dl-edf" class="btn" disabled>下載目前去識別檔</button>
         <button id="btn-dl-csv" class="btn" disabled>下載 IRB CSV</button>
         <button id="btn-dl-json" class="btn" disabled>下載 Audit JSON</button>
       </div>
     </section>
 
+    <section id="batch-section" class="card hidden">
+      <div class="section-header">
+        <h2>檔案佇列 (<span id="batch-count">0</span>)</h2>
+        <div class="wave-nav">
+          <button id="btn-deid-all" class="btn primary" disabled>批次去識別全部</button>
+          <button id="btn-dl-batch-csv" class="btn" disabled>下載合併 IRB CSV</button>
+        </div>
+      </div>
+      <div id="batch-table"></div>
+    </section>
+
     <section class="grid">
       <div class="card">
-        <h2>標頭比對 (Header Diff) &amp; TAL 個資掃描</h2>
+        <h2>標頭比對 (Header Diff)</h2>
         <pre id="header-diff">尚未載入檔案</pre>
       </div>
       <div class="card">
@@ -54,14 +65,32 @@
     </section>
 
     <section class="card">
+      <div class="section-header">
+        <h2>TAL 個資掃描明細 (<span id="tal-count">0</span>)</h2>
+        <span class="hint">點擊「定位波形」可直接跳轉至對應秒數</span>
+      </div>
+      <div id="tal-table">尚未載入檔案</div>
+    </section>
+
+    <section class="card">
       <div class="wave-header">
-        <h2>多頻道波形預覽 (30 秒 Epoch)</h2>
+        <h2>多頻道波形預覽</h2>
         <div class="wave-nav">
-          <button id="btn-prev" class="btn" disabled>◀ 上 30 秒</button>
+          <label class="inline-check">
+            <input id="chk-tal-overlay" type="checkbox" checked />
+            疊加 TAL 標記
+          </label>
+          <select id="epoch-duration" class="select" aria-label="Epoch 長度">
+            <option value="10">10s</option>
+            <option value="30" selected>30s</option>
+            <option value="60">60s</option>
+          </select>
+          <button id="btn-prev" class="btn" disabled>◀ 上一段</button>
           <span id="epoch-label">0s – 30s</span>
-          <button id="btn-next" class="btn" disabled>下 30 秒 ▶</button>
+          <button id="btn-next" class="btn" disabled>下一段 ▶</button>
         </div>
       </div>
+      <div id="channel-toggles" class="channel-toggles"></div>
       <canvas id="wave-canvas" width="1100" height="420"></canvas>
     </section>
   </main>

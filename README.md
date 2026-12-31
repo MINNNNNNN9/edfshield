@@ -48,6 +48,9 @@ cargo run -p edfshield-cli -- deid ./raw_psg/ -o ./clean_psg/ \
 
 ## Quick Start (Offline Browser / WASM)
 
+- **Online zero-upload app (GitHub Pages)**: Once loaded, runs 100% locally in your browser with multi-file batch processing, TAL PII detail jump-to-waveform, channel toggles, and 10s/30s/60s epoch preview.
+- **Build & serve locally**:
+
 ```bash
 # Requires wasm-pack (cargo install wasm-pack)
 ./scripts/build-web.sh
