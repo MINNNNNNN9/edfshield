@@ -1,3 +1,4 @@
+pub mod bids;
 pub mod date;
 pub mod deid;
 pub mod error;
@@ -11,11 +12,16 @@ pub mod tal;
 pub mod verify;
 pub mod waveform;
 
+pub use bids::{
+    bids_data_file_path, bids_stem, extract_bids_events_from_stream, format_bids_channels_tsv,
+    format_bids_dataset_description, format_bids_eeg_json, format_bids_events_tsv,
+    sanitize_bids_label, write_bids_sidecars, BidsEvent, BidsExportPaths,
+};
 pub use date::CivilDate;
 pub use deid::{
-    deidentify_stream, format_audit_csv, inspect_stream, inspect_stream_with_options,
-    inspect_stream_with_rules, inspect_stream_with_thresholds, DeidConfig, DeidReport,
-    InspectReport,
+    deidentify_stream, deterministic_date_shift_days, format_audit_csv, inspect_stream,
+    inspect_stream_with_options, inspect_stream_with_rules, inspect_stream_with_thresholds,
+    DeidConfig, DeidReport, InspectReport, SignalHeaderFinding,
 };
 pub use error::{EdfError, Result};
 pub use header::{decode_i24_le, encode_i24_le, EdfHeader, FileFormat, SignalHeader, BDF_MAGIC};
