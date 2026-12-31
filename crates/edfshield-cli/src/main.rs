@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
@@ -5,8 +6,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use edfshield_core::{
-    deidentify_stream, format_audit_csv, generate_demo_psg, inspect_stream_with_thresholds,
-    parse_audit_csv, verify_stream, AuditCsvEntry, DeidConfig, DeidReport, QcStatus, QcThresholds,
+    deidentify_stream, find_mapping_for_path, format_audit_csv, generate_demo_psg,
+    inspect_stream_with_options, parse_audit_csv, parse_batch_mapping_csv, verify_stream,
+    AuditCsvEntry, CustomRegexRule, DeidConfig, DeidReport, PiiRulesConfig, QcStatus, QcThresholds,
     VerifyConfig,
 };
 
@@ -34,6 +36,8 @@ enum Commands {
         #[arg(long, value_delimiter = ',')]
         extra_terms: Vec<String>,
         #[arg(long)]
+        pii_rules: Option<PathBuf>,
+        #[arg(long)]
         flatline_warn: Option<f64>,
         #[arg(long)]
         flatline_fail: Option<f64>,
@@ -57,6 +61,10 @@ enum Commands {
         subject_code: String,
         #[arg(long, value_delimiter = ',')]
         extra_terms: Vec<String>,
+        #[arg(long)]
+        pii_rules: Option<PathBuf>,
+        #[arg(long)]
+        mapping_csv: Option<PathBuf>,
         #[arg(long, allow_hyphen_values = true)]
         date_shift: Option<i64>,
         #[arg(long)]
@@ -95,6 +103,7 @@ fn main() -> ExitCode {
         Commands::Inspect {
             input,
             extra_terms,
+            pii_rules,
             flatline_warn,
             flatline_fail,
             clipping_warn,
@@ -122,13 +131,15 @@ fn main() -> ExitCode {
             if let Some(v) = mains_fail {
                 thresholds.mains_noise_fail = v;
             }
-            run_inspect(&input, &extra_terms, thresholds, json).map(|()| true)
+            run_inspect(&input, &extra_terms, pii_rules.as_deref(), thresholds, json).map(|()| true)
         }
         Commands::Deid {
             input,
             output,
             subject_code,
             extra_terms,
+            pii_rules,
+            mapping_csv,
             date_shift,
             keep_start_time,
             batch,
@@ -141,17 +152,24 @@ fn main() -> ExitCode {
                     &output,
                     &subject_code,
                     &extra_terms,
+                    pii_rules.as_deref(),
+                    mapping_csv.as_deref(),
                     date_shift,
                     keep_start_time,
                     audit_csv.as_deref(),
                     audit_json.as_deref(),
                 )
             } else {
+                if mapping_csv.is_some() {
+                    eprintln!("Error: --mapping-csv is only supported together with --batch");
+                    return ExitCode::FAILURE;
+                }
                 run_single_deid(
                     &input,
                     &output,
                     &subject_code,
                     &extra_terms,
+                    pii_rules.as_deref(),
                     date_shift,
                     keep_start_time,
                     audit_csv.as_deref(),
@@ -202,6 +220,21 @@ fn main() -> ExitCode {
     }
 }
 
+fn load_pii_rules(
+    cli_extra_terms: &[String],
+    rules_path: Option<&Path>,
+) -> Result<(Vec<String>, Vec<CustomRegexRule>), Box<dyn std::error::Error>> {
+    let mut terms = cli_extra_terms.to_vec();
+    let mut custom_regexes = Vec::new();
+    if let Some(path) = rules_path {
+        let content = fs::read_to_string(path)?;
+        let cfg: PiiRulesConfig = serde_json::from_str(&content)?;
+        terms.extend(cfg.extra_terms);
+        custom_regexes.extend(cfg.custom_regexes);
+    }
+    Ok((terms, custom_regexes))
+}
+
 fn run_demo(output: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
@@ -219,11 +252,18 @@ fn run_demo(output: &Path) -> Result<(), Box<dyn std::error::Error>> {
 fn run_inspect(
     input: &Path,
     extra_terms: &[String],
+    pii_rules: Option<&Path>,
     thresholds: QcThresholds,
     as_json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let (merged_terms, custom_regexes) = load_pii_rules(extra_terms, pii_rules)?;
     let file = File::open(input)?;
-    let report = inspect_stream_with_thresholds(BufReader::new(file), extra_terms, thresholds)?;
+    let report = inspect_stream_with_options(
+        BufReader::new(file),
+        &merged_terms,
+        &custom_regexes,
+        thresholds,
+    )?;
 
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -297,6 +337,7 @@ fn run_single_deid(
     output: &Path,
     subject_code: &str,
     extra_terms: &[String],
+    pii_rules: Option<&Path>,
     date_shift: Option<i64>,
     keep_start_time: bool,
     audit_csv: Option<&Path>,
@@ -306,9 +347,11 @@ fn run_single_deid(
         fs::create_dir_all(parent)?;
     }
 
+    let (merged_terms, custom_regexes) = load_pii_rules(extra_terms, pii_rules)?;
     let cfg = DeidConfig {
         subject_code: subject_code.to_string(),
-        extra_terms: extra_terms.to_vec(),
+        extra_terms: merged_terms,
+        custom_regexes,
         date_shift_days: date_shift,
         keep_start_time,
         ..Default::default()
@@ -363,6 +406,8 @@ fn run_batch_deid(
     output_dir: &Path,
     subject_prefix: &str,
     extra_terms: &[String],
+    pii_rules: Option<&Path>,
+    mapping_csv: Option<&Path>,
     date_shift: Option<i64>,
     keep_start_time: bool,
     audit_csv: Option<&Path>,
@@ -373,6 +418,11 @@ fn run_batch_deid(
     }
     fs::create_dir_all(output_dir)?;
 
+    let (base_terms, custom_regexes) = load_pii_rules(extra_terms, pii_rules)?;
+    let mapping_rows = match mapping_csv {
+        Some(path) => Some(parse_batch_mapping_csv(&fs::read_to_string(path)?)?),
+        None => None,
+    };
     let edf_files = list_edf_files(input_dir)?;
     if edf_files.is_empty() {
         return Err(format!("no .edf files found in {}", input_dir.display()).into());
@@ -386,14 +436,44 @@ fn run_batch_deid(
         base_prefix
     };
 
+    let mut code_counts: HashMap<String, usize> = HashMap::new();
     let mut rows: Vec<(String, String, DeidReport)> = Vec::with_capacity(edf_files.len());
     for (idx, src_path) in edf_files.iter().enumerate() {
-        let code = format!("{prefix}-{:03}", idx + 1);
-        let dst_path = output_dir.join(format!("{code}.edf"));
+        let (code, effective_shift, mut file_terms) = if let Some(ref map) = mapping_rows {
+            let entry = find_mapping_for_path(map, src_path)
+                .ok_or_else(|| format!("no mapping CSV entry found for {}", src_path.display()))?;
+            let mut merged = base_terms.clone();
+            merged.extend(entry.extra_terms.iter().cloned());
+            (
+                entry.subject_code.clone(),
+                entry.date_shift_days.or(date_shift),
+                merged,
+            )
+        } else {
+            (
+                format!("{prefix}-{:03}", idx + 1),
+                date_shift,
+                base_terms.clone(),
+            )
+        };
+        file_terms.sort();
+        file_terms.dedup();
+
+        // Avoid clobbering output files when multiple longitudinal visits share the same subject_code
+        let count = code_counts.entry(code.clone()).or_insert(0);
+        *count += 1;
+        let out_filename = if *count == 1 {
+            format!("{code}.edf")
+        } else {
+            format!("{code}_{count}.edf")
+        };
+        let dst_path = output_dir.join(out_filename);
+
         let cfg = DeidConfig {
             subject_code: code.clone(),
-            extra_terms: extra_terms.to_vec(),
-            date_shift_days: date_shift,
+            extra_terms: file_terms,
+            custom_regexes: custom_regexes.clone(),
+            date_shift_days: effective_shift,
             keep_start_time,
             ..Default::default()
         };
