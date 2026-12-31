@@ -92,7 +92,7 @@ pub fn verify_stream<R: Read>(reader: R, config: &VerifyConfig) -> Result<Verify
 
         let mut offset = 0usize;
         for sig in &header.signals {
-            let nbytes = sig.bytes_per_record();
+            let nbytes = sig.bytes_per_record_for(header.format);
             if sig.is_annotation() {
                 let outcome = process_tal_slot(
                     &record_buf[offset..offset + nbytes],

@@ -1,6 +1,8 @@
 use std::f64::consts::PI;
 
-use crate::header::{EdfHeader, SignalHeader, MAIN_HEADER_BYTES, SIGNAL_HEADER_BYTES};
+use crate::header::{
+    encode_i24_le, EdfHeader, FileFormat, SignalHeader, MAIN_HEADER_BYTES, SIGNAL_HEADER_BYTES,
+};
 use crate::tal::encode_tal_slot;
 
 /// Generate a realistic 60-second synthetic PSG EDF+ file containing:
@@ -92,6 +94,7 @@ pub fn generate_demo_psg() -> Vec<u8> {
     ];
 
     let header = EdfHeader {
+        format: FileFormat::Edf,
         version: "0".into(),
         patient_id: "TW998877 M 15-MAY-1982 Chen_XiaoMing".into(),
         recording_id: "Startdate 15-NOV-2025 PSG-2025-881 Tech_Lin PSG_Alice6".into(),
@@ -186,8 +189,115 @@ pub fn generate_demo_psg() -> Vec<u8> {
     out
 }
 
+/// Generate a synthetic 10-second 24-bit BioSemi BDF+ EEG file with mock Taiwan PII and QC artifacts.
+pub fn generate_demo_bdf() -> Vec<u8> {
+    let num_records: usize = 10;
+    let record_duration = 1.0;
+    let tal_samples = 40usize; // 40 * 3 = 120 bytes per record in BDF
+    let dmin = -(1 << 23); // -8388608
+    let dmax = (1 << 23) - 1; // 8388607
+
+    let signals = vec![
+        SignalHeader {
+            label: "EEG Fp1".into(),
+            transducer_type: "ActiveTwo AgAgCl".into(),
+            physical_dimension: "uV".into(),
+            physical_min: -262144.0,
+            physical_max: 262143.96875,
+            digital_min: dmin,
+            digital_max: dmax,
+            prefiltering: "HP:DC LP:52Hz".into(),
+            samples_per_record: 128,
+            reserved: String::new(),
+        },
+        SignalHeader {
+            label: "EEG Oz".into(),
+            transducer_type: "ActiveTwo AgAgCl".into(),
+            physical_dimension: "uV".into(),
+            physical_min: -262144.0,
+            physical_max: 262143.96875,
+            digital_min: dmin,
+            digital_max: dmax,
+            prefiltering: "HP:DC LP:52Hz".into(),
+            samples_per_record: 128,
+            reserved: String::new(),
+        },
+        SignalHeader {
+            label: "BDF Annotations".into(),
+            transducer_type: String::new(),
+            physical_dimension: String::new(),
+            physical_min: -1.0,
+            physical_max: 1.0,
+            digital_min: dmin,
+            digital_max: dmax,
+            prefiltering: String::new(),
+            samples_per_record: tal_samples,
+            reserved: String::new(),
+        },
+    ];
+
+    let header = EdfHeader {
+        format: FileFormat::Bdf,
+        version: "BIOSEMI".into(),
+        patient_id: "TW778899 F 20-AUG-1990 Lin_MeiLing".into(),
+        recording_id: "Startdate 15-NOV-2025 EEG-2025-102 Tech_Wu BioSemi_ActiveTwo".into(),
+        start_date: "15.11.25".into(),
+        start_time: "14.15.00".into(),
+        header_bytes: MAIN_HEADER_BYTES + signals.len() * SIGNAL_HEADER_BYTES,
+        reserved: "BDF+C".into(),
+        num_records: num_records as i64,
+        record_duration,
+        signals,
+    };
+
+    let mut out = header.to_bytes();
+    out.reserve(num_records * header.record_byte_size());
+
+    for rec in 0..num_records {
+        let t0 = rec as f64 * record_duration;
+
+        // 1. EEG Fp1 (128 Hz, 24-bit): 2s flatline at 3..5s -> QC FAIL
+        for i in 0..128 {
+            let t = t0 + i as f64 / 128.0;
+            let dig = if (3..5).contains(&rec) {
+                0i32
+            } else {
+                let uv = 45.0 * (2.0 * PI * 10.0 * t).sin();
+                phys_to_dig_i24(uv, -262144.0, 262143.96875, dmin, dmax)
+            };
+            out.extend_from_slice(&encode_i24_le(dig));
+        }
+
+        // 2. EEG Oz (128 Hz, 24-bit): clean alpha
+        for i in 0..128 {
+            let t = t0 + i as f64 / 128.0;
+            let uv = 30.0 * (2.0 * PI * 10.5 * t).sin();
+            let dig = phys_to_dig_i24(uv, -262144.0, 262143.96875, dmin, dmax);
+            out.extend_from_slice(&encode_i24_le(dig));
+        }
+
+        // 3. BDF Annotations (TAL): 120 bytes per record
+        let anns: Vec<&str> = match rec {
+            0 => vec!["Eyes closed / 姓名:林美玲 病歷號:MRN-551029"],
+            4 => vec!["身分證 A123456789 技師 Tech_Wu"],
+            7 => vec!["Alpha rhythm observed"],
+            _ => vec![],
+        };
+        let tal_slot = encode_tal_slot(t0, &anns, tal_samples * 3);
+        out.extend_from_slice(&tal_slot);
+    }
+
+    out
+}
+
 fn phys_to_dig(val: f64, pmin: f64, pmax: f64, dmin: i32, dmax: i32) -> i16 {
     let norm = ((val - pmin) / (pmax - pmin)).clamp(0.0, 1.0);
     let dig = dmin as f64 + norm * (dmax - dmin) as f64;
     dig.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+}
+
+fn phys_to_dig_i24(val: f64, pmin: f64, pmax: f64, dmin: i32, dmax: i32) -> i32 {
+    let norm = ((val - pmin) / (pmax - pmin)).clamp(0.0, 1.0);
+    let dig = dmin as f64 + norm * (dmax - dmin) as f64;
+    dig.round().clamp(f64::from(dmin), f64::from(dmax)) as i32
 }

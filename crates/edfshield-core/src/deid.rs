@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use crate::date::CivilDate;
 use crate::error::{EdfError, Result};
-use crate::header::EdfHeader;
+use crate::header::{EdfHeader, FileFormat};
 use crate::pii::{CustomRegexRule, PiiScanner};
 use crate::qc::{QcThresholds, SignalQcReport, StreamingQc};
 use crate::tal::{process_tal_slot, TalFinding};
@@ -41,6 +41,8 @@ impl Default for DeidConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeaderSummary {
+    #[serde(default)]
+    pub format: FileFormat,
     pub patient_id: String,
     pub recording_id: String,
     pub start_date: String,
@@ -55,6 +57,7 @@ pub struct HeaderSummary {
 impl From<&EdfHeader> for HeaderSummary {
     fn from(h: &EdfHeader) -> Self {
         Self {
+            format: h.format,
             patient_id: h.patient_id.clone(),
             recording_id: h.recording_id.clone(),
             start_date: h.start_date.clone(),
@@ -230,7 +233,7 @@ pub fn inspect_stream_with_options<R: Read>(
 
         let mut offset = 0usize;
         for sig in &header.signals {
-            let nbytes = sig.bytes_per_record();
+            let nbytes = sig.bytes_per_record_for(header.format);
             if sig.is_annotation() {
                 let outcome = process_tal_slot(
                     &record_buf[offset..offset + nbytes],
@@ -303,7 +306,7 @@ pub fn deidentify_stream<R: Read, W: Write>(
         let mut offset = 0usize;
         let mut record_modified = false;
         for sig in &orig_header.signals {
-            let nbytes = sig.bytes_per_record();
+            let nbytes = sig.bytes_per_record_for(orig_header.format);
             if sig.is_annotation() {
                 let outcome = process_tal_slot(
                     &record_buf[offset..offset + nbytes],
