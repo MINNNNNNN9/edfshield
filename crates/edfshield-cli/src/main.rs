@@ -9,10 +9,11 @@ use std::thread;
 
 use clap::{Parser, Subcommand};
 use edfshield_core::{
-    deidentify_stream, find_mapping_for_path, format_audit_csv, generate_demo_psg,
-    inspect_stream_with_options, parse_audit_csv, parse_batch_mapping_csv, verify_stream,
-    AuditCsvEntry, CustomRegexRule, DeidConfig, DeidReport, FileFormat, PiiRulesConfig, QcStatus,
-    QcThresholds, VerifyConfig, VerifyReport,
+    deidentify_stream, find_mapping_for_path, format_anomaly_summary, format_audit_csv,
+    generate_demo_psg, inspect_stream_with_options, parse_audit_csv, parse_batch_mapping_csv,
+    render_deid_report_html, render_inspect_report_html, verify_stream, AuditCsvEntry,
+    CustomRegexRule, DeidConfig, DeidReport, FileFormat, PiiRulesConfig, QcStatus, QcThresholds,
+    VerifyConfig, VerifyReport,
 };
 
 #[derive(Parser)]
@@ -53,6 +54,8 @@ enum Commands {
         #[arg(long)]
         mains_fail: Option<f64>,
         #[arg(long)]
+        report_html: Option<PathBuf>,
+        #[arg(long)]
         json: bool,
     },
     /// De-identify a single EDF/EDF+ file or a folder (--batch)
@@ -86,6 +89,8 @@ enum Commands {
         audit_csv: Option<PathBuf>,
         #[arg(long)]
         audit_json: Option<PathBuf>,
+        #[arg(long)]
+        report_html: Option<PathBuf>,
     },
     /// Verify a de-identified EDF/EDF+ file or folder (--batch) for zero residual PII and hash integrity
     Verify {
@@ -135,6 +140,7 @@ fn main() -> ExitCode {
             clipping_fail,
             mains_warn,
             mains_fail,
+            report_html,
             json,
         } => {
             let mut thresholds = QcThresholds::default();
@@ -156,7 +162,15 @@ fn main() -> ExitCode {
             if let Some(v) = mains_fail {
                 thresholds.mains_noise_fail = v;
             }
-            run_inspect(&input, &extra_terms, pii_rules.as_deref(), thresholds, json).map(|()| true)
+            run_inspect(
+                &input,
+                &extra_terms,
+                pii_rules.as_deref(),
+                thresholds,
+                report_html.as_deref(),
+                json,
+            )
+            .map(|()| true)
         }
         Commands::Deid {
             input,
@@ -174,6 +188,7 @@ fn main() -> ExitCode {
             continue_on_error,
             audit_csv,
             audit_json,
+            report_html,
         } => {
             if batch {
                 run_batch_deid(
@@ -191,6 +206,7 @@ fn main() -> ExitCode {
                     continue_on_error,
                     audit_csv.as_deref(),
                     audit_json.as_deref(),
+                    report_html.as_deref(),
                 )
             } else {
                 if mapping_csv.is_some() {
@@ -221,6 +237,7 @@ fn main() -> ExitCode {
                     keep_start_time,
                     audit_csv.as_deref(),
                     audit_json.as_deref(),
+                    report_html.as_deref(),
                 )
                 .map(|()| true)
             }
@@ -372,6 +389,7 @@ fn run_inspect(
     extra_terms: &[String],
     pii_rules: Option<&Path>,
     thresholds: QcThresholds,
+    report_html: Option<&Path>,
     as_json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (merged_terms, custom_regexes) = load_pii_rules(extra_terms, pii_rules)?;
@@ -382,6 +400,16 @@ fn run_inspect(
         &custom_regexes,
         thresholds,
     )?;
+
+    if let Some(html_path) = report_html {
+        if let Some(parent) = html_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(
+            html_path,
+            render_inspect_report_html(&input.display().to_string(), &report),
+        )?;
+    }
 
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -446,6 +474,12 @@ fn run_inspect(
             m60,
             format_qc_status(ch.status)
         );
+        if !ch.anomalies.is_empty() {
+            println!("    Anomalies: {}", format_anomaly_summary(&ch.anomalies));
+        }
+    }
+    if let Some(html_path) = report_html {
+        println!("\nHTML Report saved: {}", html_path.display());
     }
 
     Ok(())
@@ -462,6 +496,7 @@ fn run_single_deid(
     keep_start_time: bool,
     audit_csv: Option<&Path>,
     audit_json: Option<&Path>,
+    report_html: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
@@ -502,12 +537,13 @@ fn run_single_deid(
     println!("  Input SHA-256   : {}", report.input_sha256);
     println!("  Output SHA-256  : {}", report.output_sha256);
 
+    let row = (
+        input.display().to_string(),
+        output.display().to_string(),
+        report.clone(),
+    );
     if let Some(csv_path) = audit_csv {
-        let csv = format_audit_csv(&[(
-            input.display().to_string(),
-            output.display().to_string(),
-            report.clone(),
-        )]);
+        let csv = format_audit_csv(std::slice::from_ref(&row));
         fs::write(csv_path, csv)?;
         println!("  Audit CSV saved : {}", csv_path.display());
     }
@@ -515,6 +551,17 @@ fn run_single_deid(
     if let Some(json_path) = audit_json {
         fs::write(json_path, serde_json::to_string_pretty(&report)?)?;
         println!("  Audit JSON saved: {}", json_path.display());
+    }
+
+    if let Some(html_path) = report_html {
+        if let Some(parent) = html_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(
+            html_path,
+            render_deid_report_html(std::slice::from_ref(&row)),
+        )?;
+        println!("  HTML Report     : {}", html_path.display());
     }
 
     Ok(())
@@ -536,6 +583,7 @@ fn run_batch_deid(
     continue_on_error: bool,
     audit_csv: Option<&Path>,
     audit_json: Option<&Path>,
+    report_html: Option<&Path>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     if !input_dir.is_dir() {
         return Err(format!("batch input is not a directory: {}", input_dir.display()).into());
@@ -720,6 +768,13 @@ fn run_batch_deid(
             fs::write(json_path, serde_json::to_string_pretty(&reports)?)?;
             println!("Batch Audit JSON saved: {}", json_path.display());
         }
+    }
+    if let Some(html_path) = report_html {
+        if let Some(parent) = html_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(html_path, render_deid_report_html(&rows))?;
+        println!("Batch HTML Report saved: {}", html_path.display());
     }
 
     if !errors.is_empty() {

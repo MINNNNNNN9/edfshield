@@ -5,6 +5,7 @@ pub mod header;
 pub mod mapping;
 pub mod pii;
 pub mod qc;
+pub mod report;
 pub mod synthetic;
 pub mod tal;
 pub mod verify;
@@ -20,7 +21,10 @@ pub use error::{EdfError, Result};
 pub use header::{decode_i24_le, encode_i24_le, EdfHeader, FileFormat, SignalHeader, BDF_MAGIC};
 pub use mapping::{find_mapping_for_path, parse_batch_mapping_csv, BatchMappingRow};
 pub use pii::{CustomRegexRule, PiiCategory, PiiMatch, PiiRulesConfig, PiiScanner};
-pub use qc::{ChannelQc, QcStatus, QcThresholds, SignalQcReport};
+pub use qc::{ChannelQc, QcAnomalyKind, QcAnomalySegment, QcStatus, QcThresholds, SignalQcReport};
+pub use report::{
+    format_anomaly_summary, format_mmss, render_deid_report_html, render_inspect_report_html,
+};
 pub use synthetic::{generate_demo_bdf, generate_demo_psg};
 pub use tal::{encode_tal_slot, process_tal_slot, TalFinding};
 pub use verify::{
