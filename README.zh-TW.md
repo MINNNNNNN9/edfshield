@@ -32,6 +32,11 @@ cargo run -p edfshield-cli -- deid demo_psg.edf -o demo_clean.edf \
 # 整個資料夾批次去識別化（日期平移 -365 天，保留同受試者追蹤間隔）
 cargo run -p edfshield-cli -- deid ./raw_psg/ -o ./clean_psg/ \
   --batch --date-shift=-365 --audit-csv batch_mapping.csv
+
+# 獨立驗證去識別後檔案是否符合零殘留個資與 SHA-256 稽核完整性（失敗回傳非零 exit code）
+cargo run -p edfshield-cli -- verify demo_clean.edf \
+  --extra-terms "陳小明" \
+  --audit-csv irb_mapping.csv
 ```
 
 ## 快速上手（瀏覽器 WASM 離線版）

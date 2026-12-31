@@ -6,6 +6,7 @@ pub mod pii;
 pub mod qc;
 pub mod synthetic;
 pub mod tal;
+pub mod verify;
 pub mod waveform;
 
 pub use date::CivilDate;
@@ -18,6 +19,10 @@ pub use pii::{PiiCategory, PiiMatch, PiiScanner};
 pub use qc::{ChannelQc, QcStatus, SignalQcReport};
 pub use synthetic::generate_demo_psg;
 pub use tal::{encode_tal_slot, process_tal_slot, TalFinding};
+pub use verify::{
+    parse_audit_csv, verify_stream, AuditCsvEntry, VerifyConfig, VerifyIssue, VerifyIssueKind,
+    VerifyReport,
+};
 pub use waveform::{extract_waveform_epoch, ChannelWaveform, WaveformEpoch};
 
 #[cfg(test)]

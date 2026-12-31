@@ -5,8 +5,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use edfshield_core::{
-    deidentify_stream, format_audit_csv, generate_demo_psg, inspect_stream, DeidConfig, DeidReport,
-    QcStatus,
+    deidentify_stream, format_audit_csv, generate_demo_psg, inspect_stream, parse_audit_csv,
+    verify_stream, AuditCsvEntry, DeidConfig, DeidReport, QcStatus, VerifyConfig,
 };
 
 #[derive(Parser)]
@@ -55,17 +55,35 @@ enum Commands {
         #[arg(long)]
         audit_json: Option<PathBuf>,
     },
+    /// Verify a de-identified EDF/EDF+ file or folder (--batch) for zero residual PII and hash integrity
+    Verify {
+        input: PathBuf,
+        #[arg(long, value_delimiter = ',')]
+        extra_terms: Vec<String>,
+        #[arg(long)]
+        audit_csv: Option<PathBuf>,
+        #[arg(long)]
+        expected_sha256: Option<String>,
+        #[arg(long)]
+        subject_code: Option<String>,
+        #[arg(long)]
+        allow_non_zero_start_time: bool,
+        #[arg(long)]
+        batch: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.command {
-        Commands::Demo { output } => run_demo(&output),
+        Commands::Demo { output } => run_demo(&output).map(|()| true),
         Commands::Inspect {
             input,
             extra_terms,
             json,
-        } => run_inspect(&input, &extra_terms, json),
+        } => run_inspect(&input, &extra_terms, json).map(|()| true),
         Commands::Deid {
             input,
             output,
@@ -77,7 +95,7 @@ fn main() -> ExitCode {
             audit_csv,
             audit_json,
         } => {
-            if batch {
+            let r = if batch {
                 run_batch_deid(
                     &input,
                     &output,
@@ -99,12 +117,44 @@ fn main() -> ExitCode {
                     audit_csv.as_deref(),
                     audit_json.as_deref(),
                 )
+            };
+            r.map(|()| true)
+        }
+        Commands::Verify {
+            input,
+            extra_terms,
+            audit_csv,
+            expected_sha256,
+            subject_code,
+            allow_non_zero_start_time,
+            batch,
+            json,
+        } => {
+            if batch {
+                run_batch_verify(
+                    &input,
+                    &extra_terms,
+                    audit_csv.as_deref(),
+                    allow_non_zero_start_time,
+                    json,
+                )
+            } else {
+                run_single_verify(
+                    &input,
+                    &extra_terms,
+                    audit_csv.as_deref(),
+                    expected_sha256,
+                    subject_code,
+                    allow_non_zero_start_time,
+                    json,
+                )
             }
         }
     };
 
     match res {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
         Err(e) => {
             eprintln!("Error: {e}");
             ExitCode::FAILURE
@@ -273,17 +323,7 @@ fn run_batch_deid(
     }
     fs::create_dir_all(output_dir)?;
 
-    let mut edf_files: Vec<PathBuf> = fs::read_dir(input_dir)?
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("edf"))
-        })
-        .collect();
-    edf_files.sort();
-
+    let edf_files = list_edf_files(input_dir)?;
     if edf_files.is_empty() {
         return Err(format!("no .edf files found in {}", input_dir.display()).into());
     }
@@ -337,6 +377,178 @@ fn run_batch_deid(
     }
 
     Ok(())
+}
+
+fn run_single_verify(
+    input: &Path,
+    extra_terms: &[String],
+    audit_csv: Option<&Path>,
+    expected_sha256: Option<String>,
+    subject_code: Option<String>,
+    allow_non_zero_start_time: bool,
+    as_json: bool,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let audit_entries = load_audit_csv(audit_csv)?;
+    let matched = audit_entries
+        .as_deref()
+        .and_then(|entries| find_audit_entry(entries, input));
+
+    if audit_csv.is_some() && matched.is_none() {
+        return Err(format!(
+            "no matching output_file entry found in audit CSV for {}",
+            input.display()
+        )
+        .into());
+    }
+
+    let cfg = VerifyConfig {
+        extra_terms: extra_terms.to_vec(),
+        expected_sha256: expected_sha256.or_else(|| matched.map(|m| m.output_sha256.clone())),
+        expected_subject_code: subject_code.or_else(|| matched.map(|m| m.subject_code.clone())),
+        allow_non_zero_start_time,
+    };
+
+    let report = verify_stream(BufReader::new(File::open(input)?), &cfg)?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(report.passed);
+    }
+
+    println!("=== EDFShield Verify: {} ===", input.display());
+    println!(
+        "Status       : {}",
+        if report.passed { "PASS" } else { "FAIL" }
+    );
+    println!("SHA-256      : {}", report.sha256);
+    println!("Patient ID   : {}", report.header.patient_id);
+    println!("Recording ID : {}", report.header.recording_id);
+    println!(
+        "Start        : {} {}",
+        report.header.start_date, report.header.start_time
+    );
+    println!("TAL Residual : {}", report.tal_findings_total);
+    if !report.issues.is_empty() {
+        println!("\n--- Verification Failures ({}) ---", report.issues.len());
+        for issue in &report.issues {
+            println!(
+                "  - [{:?}] ({}): {}",
+                issue.kind, issue.field, issue.message
+            );
+        }
+    }
+
+    Ok(report.passed)
+}
+
+fn run_batch_verify(
+    input_dir: &Path,
+    extra_terms: &[String],
+    audit_csv: Option<&Path>,
+    allow_non_zero_start_time: bool,
+    as_json: bool,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    if !input_dir.is_dir() {
+        return Err(format!("batch input is not a directory: {}", input_dir.display()).into());
+    }
+    let edf_files = list_edf_files(input_dir)?;
+    if edf_files.is_empty() {
+        return Err(format!("no .edf files found in {}", input_dir.display()).into());
+    }
+
+    let audit_entries = load_audit_csv(audit_csv)?;
+    let mut results: Vec<serde_json::Value> = Vec::with_capacity(edf_files.len());
+    let mut all_passed = true;
+
+    for (idx, path) in edf_files.iter().enumerate() {
+        let matched = audit_entries
+            .as_deref()
+            .and_then(|entries| find_audit_entry(entries, path));
+        if audit_csv.is_some() && matched.is_none() {
+            return Err(format!(
+                "no matching output_file entry found in audit CSV for {}",
+                path.display()
+            )
+            .into());
+        }
+
+        let cfg = VerifyConfig {
+            extra_terms: extra_terms.to_vec(),
+            expected_sha256: matched.map(|m| m.output_sha256.clone()),
+            expected_subject_code: matched.map(|m| m.subject_code.clone()),
+            allow_non_zero_start_time,
+        };
+        let report = verify_stream(BufReader::new(File::open(path)?), &cfg)?;
+        if !report.passed {
+            all_passed = false;
+        }
+        if !as_json {
+            println!(
+                "[{}/{}] {} -> {} (TAL residual={}, issues={})",
+                idx + 1,
+                edf_files.len(),
+                path.display(),
+                if report.passed { "PASS" } else { "FAIL" },
+                report.tal_findings_total,
+                report.issues.len()
+            );
+            for issue in &report.issues {
+                println!(
+                    "    - [{:?}] ({}): {}",
+                    issue.kind, issue.field, issue.message
+                );
+            }
+        }
+        results.push(serde_json::json!({
+            "file": path.display().to_string(),
+            "report": report,
+        }));
+    }
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&results)?);
+    }
+
+    Ok(all_passed)
+}
+
+fn list_edf_files(dir: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
+    let mut edf_files: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("edf"))
+        })
+        .collect();
+    edf_files.sort();
+    Ok(edf_files)
+}
+
+fn load_audit_csv(
+    audit_csv: Option<&Path>,
+) -> Result<Option<Vec<AuditCsvEntry>>, Box<dyn std::error::Error>> {
+    match audit_csv {
+        Some(path) => {
+            let content = fs::read_to_string(path)?;
+            Ok(Some(parse_audit_csv(&content)?))
+        }
+        None => Ok(None),
+    }
+}
+
+fn find_audit_entry<'a>(entries: &'a [AuditCsvEntry], target: &Path) -> Option<&'a AuditCsvEntry> {
+    let target_str = target.to_string_lossy();
+    if let Some(exact) = entries.iter().find(|e| e.output_file == target_str) {
+        return Some(exact);
+    }
+    let target_name = target.file_name()?.to_string_lossy();
+    entries.iter().find(|e| {
+        Path::new(&e.output_file)
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy() == target_name)
+    })
 }
 
 fn format_qc_status(status: QcStatus) -> &'static str {
