@@ -3,13 +3,16 @@ use std::fs::{self, File};
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::thread;
 
 use clap::{Parser, Subcommand};
 use edfshield_core::{
     deidentify_stream, find_mapping_for_path, format_audit_csv, generate_demo_psg,
     inspect_stream_with_options, parse_audit_csv, parse_batch_mapping_csv, verify_stream,
     AuditCsvEntry, CustomRegexRule, DeidConfig, DeidReport, FileFormat, PiiRulesConfig, QcStatus,
-    QcThresholds, VerifyConfig,
+    QcThresholds, VerifyConfig, VerifyReport,
 };
 
 #[derive(Parser)]
@@ -72,6 +75,14 @@ enum Commands {
         #[arg(long)]
         batch: bool,
         #[arg(long)]
+        recursive: bool,
+        #[arg(short = 'j', long)]
+        jobs: Option<usize>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        continue_on_error: bool,
+        #[arg(long)]
         audit_csv: Option<PathBuf>,
         #[arg(long)]
         audit_json: Option<PathBuf>,
@@ -81,6 +92,8 @@ enum Commands {
         input: PathBuf,
         #[arg(long, value_delimiter = ',')]
         extra_terms: Vec<String>,
+        #[arg(long)]
+        pii_rules: Option<PathBuf>,
         #[arg(long)]
         audit_csv: Option<PathBuf>,
         #[arg(long)]
@@ -92,8 +105,20 @@ enum Commands {
         #[arg(long)]
         batch: bool,
         #[arg(long)]
+        recursive: bool,
+        #[arg(short = 'j', long)]
+        jobs: Option<usize>,
+        #[arg(long)]
+        continue_on_error: bool,
+        #[arg(long)]
         json: bool,
     },
+}
+
+struct BatchDeidPlan {
+    src_path: PathBuf,
+    dst_path: PathBuf,
+    config: DeidConfig,
 }
 
 fn main() -> ExitCode {
@@ -143,10 +168,14 @@ fn main() -> ExitCode {
             date_shift,
             keep_start_time,
             batch,
+            recursive,
+            jobs,
+            dry_run,
+            continue_on_error,
             audit_csv,
             audit_json,
         } => {
-            let r = if batch {
+            if batch {
                 run_batch_deid(
                     &input,
                     &output,
@@ -156,6 +185,10 @@ fn main() -> ExitCode {
                     mapping_csv.as_deref(),
                     date_shift,
                     keep_start_time,
+                    recursive,
+                    jobs,
+                    dry_run,
+                    continue_on_error,
                     audit_csv.as_deref(),
                     audit_json.as_deref(),
                 )
@@ -163,6 +196,20 @@ fn main() -> ExitCode {
                 if mapping_csv.is_some() {
                     eprintln!("Error: --mapping-csv is only supported together with --batch");
                     return ExitCode::FAILURE;
+                }
+                if recursive {
+                    eprintln!("Error: --recursive is only supported together with --batch");
+                    return ExitCode::FAILURE;
+                }
+                if dry_run {
+                    println!(
+                        "[DRY-RUN] {} -> {} (code={}, date_shift={:?})",
+                        input.display(),
+                        output.display(),
+                        subject_code,
+                        date_shift
+                    );
+                    return ExitCode::SUCCESS;
                 }
                 run_single_deid(
                     &input,
@@ -175,31 +222,44 @@ fn main() -> ExitCode {
                     audit_csv.as_deref(),
                     audit_json.as_deref(),
                 )
-            };
-            r.map(|()| true)
+                .map(|()| true)
+            }
         }
         Commands::Verify {
             input,
             extra_terms,
+            pii_rules,
             audit_csv,
             expected_sha256,
             subject_code,
             allow_non_zero_start_time,
             batch,
+            recursive,
+            jobs,
+            continue_on_error,
             json,
         } => {
             if batch {
                 run_batch_verify(
                     &input,
                     &extra_terms,
+                    pii_rules.as_deref(),
                     audit_csv.as_deref(),
                     allow_non_zero_start_time,
+                    recursive,
+                    jobs,
+                    continue_on_error,
                     json,
                 )
             } else {
+                if recursive {
+                    eprintln!("Error: --recursive is only supported together with --batch");
+                    return ExitCode::FAILURE;
+                }
                 run_single_verify(
                     &input,
                     &extra_terms,
+                    pii_rules.as_deref(),
                     audit_csv.as_deref(),
                     expected_sha256,
                     subject_code,
@@ -218,6 +278,64 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn resolve_jobs(jobs: Option<usize>, item_count: usize) -> Result<usize, String> {
+    let requested = match jobs {
+        Some(0) => return Err("--jobs must be at least 1".to_string()),
+        Some(n) => n,
+        None => thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1),
+    };
+    Ok(requested.min(item_count.max(1)))
+}
+
+fn run_parallel<T, R, F>(items: &[T], jobs: usize, worker_fn: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(usize, &T) -> R + Sync,
+{
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let worker_count = jobs.clamp(1, items.len());
+    if worker_count == 1 {
+        return items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| worker_fn(idx, item))
+            .collect();
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<R>>> = Mutex::new((0..items.len()).map(|_| None).collect());
+
+    thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let next_idx = &next_idx;
+            let results = &results;
+            let worker_fn = &worker_fn;
+            scope.spawn(move || loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= items.len() {
+                    break;
+                }
+                let out = worker_fn(idx, &items[idx]);
+                if let Ok(mut guard) = results.lock() {
+                    guard[idx] = Some(out);
+                }
+            });
+        }
+    });
+
+    results
+        .into_inner()
+        .expect("worker mutex poisoned")
+        .into_iter()
+        .map(|slot| slot.expect("every batch item must produce a result"))
+        .collect()
 }
 
 fn load_pii_rules(
@@ -412,23 +530,28 @@ fn run_batch_deid(
     mapping_csv: Option<&Path>,
     date_shift: Option<i64>,
     keep_start_time: bool,
+    recursive: bool,
+    jobs: Option<usize>,
+    dry_run: bool,
+    continue_on_error: bool,
     audit_csv: Option<&Path>,
     audit_json: Option<&Path>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<bool, Box<dyn std::error::Error>> {
     if !input_dir.is_dir() {
         return Err(format!("batch input is not a directory: {}", input_dir.display()).into());
     }
-    fs::create_dir_all(output_dir)?;
 
     let (base_terms, custom_regexes) = load_pii_rules(extra_terms, pii_rules)?;
     let mapping_rows = match mapping_csv {
         Some(path) => Some(parse_batch_mapping_csv(&fs::read_to_string(path)?)?),
         None => None,
     };
-    let edf_files = list_edf_files(input_dir)?;
+    let edf_files = list_edf_files(input_dir, recursive)?;
     if edf_files.is_empty() {
         return Err(format!("no .edf/.bdf files found in {}", input_dir.display()).into());
     }
+
+    let worker_jobs = resolve_jobs(jobs, edf_files.len())?;
 
     let base_prefix =
         subject_prefix.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-' || c == '_');
@@ -438,8 +561,9 @@ fn run_batch_deid(
         base_prefix
     };
 
-    let mut code_counts: HashMap<String, usize> = HashMap::new();
-    let mut rows: Vec<(String, String, DeidReport)> = Vec::with_capacity(edf_files.len());
+    // Build deterministic per-file plan before parallel execution
+    let mut dst_counts: HashMap<(PathBuf, String), usize> = HashMap::new();
+    let mut plans: Vec<BatchDeidPlan> = Vec::with_capacity(edf_files.len());
     for (idx, src_path) in edf_files.iter().enumerate() {
         let (code, effective_shift, mut file_terms) = if let Some(ref map) = mapping_rows {
             let entry = find_mapping_for_path(map, src_path)
@@ -470,65 +594,158 @@ fn run_batch_deid(
         } else {
             "edf"
         };
+
+        let target_dir = if recursive {
+            let rel_parent = src_path
+                .strip_prefix(input_dir)
+                .ok()
+                .and_then(|rel| rel.parent())
+                .unwrap_or_else(|| Path::new(""));
+            output_dir.join(rel_parent)
+        } else {
+            output_dir.to_path_buf()
+        };
+
         // Avoid clobbering output files when multiple longitudinal visits share the same subject_code
-        let count = code_counts.entry(code.clone()).or_insert(0);
+        let count = dst_counts
+            .entry((target_dir.clone(), code.clone()))
+            .or_insert(0);
         *count += 1;
         let out_filename = if *count == 1 {
             format!("{code}.{out_ext}")
         } else {
             format!("{code}_{count}.{out_ext}")
         };
-        let dst_path = output_dir.join(out_filename);
-        let cfg = DeidConfig {
-            subject_code: code.clone(),
-            extra_terms: file_terms,
-            custom_regexes: custom_regexes.clone(),
-            date_shift_days: effective_shift,
-            keep_start_time,
-            ..Default::default()
-        };
-        let reader = BufReader::new(File::open(src_path)?);
-        let writer = BufWriter::new(File::create(&dst_path)?);
-        let report = deidentify_stream(reader, writer, &cfg)?;
+        let dst_path = target_dir.join(out_filename);
+
+        plans.push(BatchDeidPlan {
+            src_path: src_path.clone(),
+            dst_path,
+            config: DeidConfig {
+                subject_code: code,
+                extra_terms: file_terms,
+                custom_regexes: custom_regexes.clone(),
+                date_shift_days: effective_shift,
+                keep_start_time,
+                ..Default::default()
+            },
+        });
+    }
+
+    if dry_run {
         println!(
-            "[{}/{}] {} -> {} (code={}, TAL redactions={}, QC={})",
-            idx + 1,
-            edf_files.len(),
-            src_path.display(),
-            dst_path.display(),
-            code,
-            report.tal_findings_total,
-            format_qc_status(report.qc.overall_status)
+            "=== DRY-RUN Batch De-ID ({} files, recursive={}, jobs={}) ===",
+            plans.len(),
+            recursive,
+            worker_jobs
         );
-        rows.push((
-            src_path.display().to_string(),
-            dst_path.display().to_string(),
-            report,
-        ));
+        for (idx, plan) in plans.iter().enumerate() {
+            println!(
+                "[{}/{}] {} -> {} (code={}, date_shift={:?})",
+                idx + 1,
+                plans.len(),
+                plan.src_path.display(),
+                plan.dst_path.display(),
+                plan.config.subject_code,
+                plan.config.date_shift_days
+            );
+        }
+        return Ok(true);
+    }
+
+    // Ensure all destination directories exist up-front before parallel workers write files
+    fs::create_dir_all(output_dir)?;
+    for plan in &plans {
+        if let Some(parent) = plan.dst_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let outcomes: Vec<Result<DeidReport, String>> = run_parallel(&plans, worker_jobs, |_, plan| {
+        let reader = File::open(&plan.src_path)
+            .map(BufReader::new)
+            .map_err(|e| format!("failed to open {}: {e}", plan.src_path.display()))?;
+        let writer = File::create(&plan.dst_path)
+            .map(BufWriter::new)
+            .map_err(|e| format!("failed to create {}: {e}", plan.dst_path.display()))?;
+        match deidentify_stream(reader, writer, &plan.config) {
+            Ok(report) => Ok(report),
+            Err(e) => {
+                let _ = fs::remove_file(&plan.dst_path);
+                Err(format!("{}: {e}", plan.src_path.display()))
+            }
+        }
+    });
+
+    let mut rows: Vec<(String, String, DeidReport)> = Vec::with_capacity(plans.len());
+    let mut errors: Vec<String> = Vec::new();
+    for (idx, (plan, outcome)) in plans.iter().zip(outcomes).enumerate() {
+        match outcome {
+            Ok(report) => {
+                println!(
+                    "[{}/{}] {} -> {} (code={}, TAL redactions={}, QC={})",
+                    idx + 1,
+                    plans.len(),
+                    plan.src_path.display(),
+                    plan.dst_path.display(),
+                    plan.config.subject_code,
+                    report.tal_findings_total,
+                    format_qc_status(report.qc.overall_status)
+                );
+                rows.push((
+                    plan.src_path.display().to_string(),
+                    plan.dst_path.display().to_string(),
+                    report,
+                ));
+            }
+            Err(err) => {
+                if !continue_on_error {
+                    return Err(err.into());
+                }
+                eprintln!("[{}/{}] ERROR: {err}", idx + 1, plans.len());
+                errors.push(err);
+            }
+        }
     }
 
     if let Some(csv_path) = audit_csv {
-        fs::write(csv_path, format_audit_csv(&rows))?;
-        println!("Batch Audit CSV saved : {}", csv_path.display());
+        if !rows.is_empty() {
+            fs::write(csv_path, format_audit_csv(&rows))?;
+            println!("Batch Audit CSV saved : {}", csv_path.display());
+        }
     }
     if let Some(json_path) = audit_json {
-        let reports: Vec<&DeidReport> = rows.iter().map(|(_, _, r)| r).collect();
-        fs::write(json_path, serde_json::to_string_pretty(&reports)?)?;
-        println!("Batch Audit JSON saved: {}", json_path.display());
+        if !rows.is_empty() {
+            let reports: Vec<&DeidReport> = rows.iter().map(|(_, _, r)| r).collect();
+            fs::write(json_path, serde_json::to_string_pretty(&reports)?)?;
+            println!("Batch Audit JSON saved: {}", json_path.display());
+        }
     }
 
-    Ok(())
+    if !errors.is_empty() {
+        eprintln!(
+            "Batch completed with {} error(s) out of {} file(s).",
+            errors.len(),
+            plans.len()
+        );
+        return Ok(false);
+    }
+
+    Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_single_verify(
     input: &Path,
     extra_terms: &[String],
+    pii_rules: Option<&Path>,
     audit_csv: Option<&Path>,
     expected_sha256: Option<String>,
     subject_code: Option<String>,
     allow_non_zero_start_time: bool,
     as_json: bool,
 ) -> Result<bool, Box<dyn std::error::Error>> {
+    let (merged_terms, custom_regexes) = load_pii_rules(extra_terms, pii_rules)?;
     let audit_entries = load_audit_csv(audit_csv)?;
     let matched = audit_entries
         .as_deref()
@@ -543,7 +760,8 @@ fn run_single_verify(
     }
 
     let cfg = VerifyConfig {
-        extra_terms: extra_terms.to_vec(),
+        extra_terms: merged_terms,
+        custom_regexes,
         expected_sha256: expected_sha256.or_else(|| matched.map(|m| m.output_sha256.clone())),
         expected_subject_code: subject_code.or_else(|| matched.map(|m| m.subject_code.clone())),
         allow_non_zero_start_time,
@@ -582,26 +800,32 @@ fn run_single_verify(
     Ok(report.passed)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_batch_verify(
     input_dir: &Path,
     extra_terms: &[String],
+    pii_rules: Option<&Path>,
     audit_csv: Option<&Path>,
     allow_non_zero_start_time: bool,
+    recursive: bool,
+    jobs: Option<usize>,
+    continue_on_error: bool,
     as_json: bool,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     if !input_dir.is_dir() {
         return Err(format!("batch input is not a directory: {}", input_dir.display()).into());
     }
-    let edf_files = list_edf_files(input_dir)?;
+    let (merged_terms, custom_regexes) = load_pii_rules(extra_terms, pii_rules)?;
+    let edf_files = list_edf_files(input_dir, recursive)?;
     if edf_files.is_empty() {
         return Err(format!("no .edf/.bdf files found in {}", input_dir.display()).into());
     }
 
+    let worker_jobs = resolve_jobs(jobs, edf_files.len())?;
     let audit_entries = load_audit_csv(audit_csv)?;
-    let mut results: Vec<serde_json::Value> = Vec::with_capacity(edf_files.len());
-    let mut all_passed = true;
 
-    for (idx, path) in edf_files.iter().enumerate() {
+    let mut verify_plans: Vec<(PathBuf, VerifyConfig)> = Vec::with_capacity(edf_files.len());
+    for path in &edf_files {
         let matched = audit_entries
             .as_deref()
             .and_then(|entries| find_audit_entry(entries, path));
@@ -612,38 +836,71 @@ fn run_batch_verify(
             )
             .into());
         }
+        verify_plans.push((
+            path.clone(),
+            VerifyConfig {
+                extra_terms: merged_terms.clone(),
+                custom_regexes: custom_regexes.clone(),
+                expected_sha256: matched.map(|m| m.output_sha256.clone()),
+                expected_subject_code: matched.map(|m| m.subject_code.clone()),
+                allow_non_zero_start_time,
+            },
+        ));
+    }
 
-        let cfg = VerifyConfig {
-            extra_terms: extra_terms.to_vec(),
-            expected_sha256: matched.map(|m| m.output_sha256.clone()),
-            expected_subject_code: matched.map(|m| m.subject_code.clone()),
-            allow_non_zero_start_time,
-        };
-        let report = verify_stream(BufReader::new(File::open(path)?), &cfg)?;
-        if !report.passed {
-            all_passed = false;
-        }
-        if !as_json {
-            println!(
-                "[{}/{}] {} -> {} (TAL residual={}, issues={})",
-                idx + 1,
-                edf_files.len(),
-                path.display(),
-                if report.passed { "PASS" } else { "FAIL" },
-                report.tal_findings_total,
-                report.issues.len()
-            );
-            for issue in &report.issues {
-                println!(
-                    "    - [{:?}] ({}): {}",
-                    issue.kind, issue.field, issue.message
-                );
+    let outcomes: Vec<Result<VerifyReport, String>> =
+        run_parallel(&verify_plans, worker_jobs, |_, (path, cfg)| {
+            let reader = File::open(path)
+                .map(BufReader::new)
+                .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+            verify_stream(reader, cfg).map_err(|e| format!("{}: {e}", path.display()))
+        });
+
+    let mut results: Vec<serde_json::Value> = Vec::with_capacity(verify_plans.len());
+    let mut all_passed = true;
+
+    for (idx, ((path, _), outcome)) in verify_plans.iter().zip(outcomes).enumerate() {
+        match outcome {
+            Ok(report) => {
+                if !report.passed {
+                    all_passed = false;
+                }
+                if !as_json {
+                    println!(
+                        "[{}/{}] {} -> {} (TAL residual={}, issues={})",
+                        idx + 1,
+                        verify_plans.len(),
+                        path.display(),
+                        if report.passed { "PASS" } else { "FAIL" },
+                        report.tal_findings_total,
+                        report.issues.len()
+                    );
+                    for issue in &report.issues {
+                        println!(
+                            "    - [{:?}] ({}): {}",
+                            issue.kind, issue.field, issue.message
+                        );
+                    }
+                }
+                results.push(serde_json::json!({
+                    "file": path.display().to_string(),
+                    "report": report,
+                }));
+            }
+            Err(err) => {
+                if !continue_on_error {
+                    return Err(err.into());
+                }
+                all_passed = false;
+                if !as_json {
+                    eprintln!("[{}/{}] ERROR: {err}", idx + 1, verify_plans.len());
+                }
+                results.push(serde_json::json!({
+                    "file": path.display().to_string(),
+                    "error": err,
+                }));
             }
         }
-        results.push(serde_json::json!({
-            "file": path.display().to_string(),
-            "report": report,
-        }));
     }
 
     if as_json {
@@ -653,20 +910,36 @@ fn run_batch_verify(
     Ok(all_passed)
 }
 
-fn list_edf_files(dir: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
-    let mut edf_files: Vec<PathBuf> = fs::read_dir(dir)?
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("edf") || ext.eq_ignore_ascii_case("bdf")
-                    })
-        })
-        .collect();
+fn list_edf_files(dir: &Path, recursive: bool) -> Result<Vec<PathBuf>, std::io::Error> {
+    let mut edf_files = Vec::new();
+    collect_edf_files(dir, recursive, &mut edf_files)?;
     edf_files.sort();
     Ok(edf_files)
+}
+
+fn collect_edf_files(
+    dir: &Path,
+    recursive: bool,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), std::io::Error> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            if recursive {
+                collect_edf_files(&path, true, out)?;
+            }
+        } else if path.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("edf") || ext.eq_ignore_ascii_case("bdf")
+                })
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
 }
 
 fn load_audit_csv(
