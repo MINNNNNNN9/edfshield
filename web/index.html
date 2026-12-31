@@ -3,19 +3,32 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>EDFShield — 零上傳 EDF/EDF+ 去識別化與訊號品管</title>
+  <title>EDFShield — 零上傳 EDF/EDF+/BDF+ 去識別化與訊號品管</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
   <header class="topbar">
     <div>
       <h1>EDFShield</h1>
-      <p class="subtitle">100% 本機離線 WebAssembly — 檔案絕不離開院內電腦</p>
+      <p class="subtitle">100% 本機離線 WebAssembly — 檔案絕不離開院內電腦（Web Worker 背景運算）</p>
     </div>
-    <button id="btn-demo" class="btn primary">載入示範 PSG</button>
+    <div class="topbar-actions">
+      <button id="btn-demo" class="btn primary">載入示範 PSG (EDF+)</button>
+      <button id="btn-demo-bdf" class="btn">載入示範 BDF+</button>
+    </div>
   </header>
 
   <main class="container">
+    <section id="progress-bar" class="card progress-card hidden" aria-live="polite">
+      <div class="progress-header">
+        <span id="progress-text">背景處理中...</span>
+        <span id="progress-pct">0%</span>
+      </div>
+      <div class="progress-track">
+        <div id="progress-fill" class="progress-fill" style="width: 0%"></div>
+      </div>
+    </section>
+
     <section id="dropzone" class="card dropzone">
       <p>拖放一個或多個 <code>.edf</code> / <code>.bdf</code> 檔案到此處，或點擊選擇檔案（支援批次處理）</p>
       <input id="file-input" type="file" accept=".edf,.EDF,.bdf,.BDF" multiple hidden />
@@ -36,21 +49,78 @@
       </div>
       <div class="actions">
         <button id="btn-deid" class="btn primary" disabled>執行去識別化</button>
+        <button id="btn-verify" class="btn" disabled>執行零殘留驗證</button>
         <button id="btn-dl-edf" class="btn" disabled>下載目前去識別檔</button>
         <button id="btn-dl-csv" class="btn" disabled>下載 IRB CSV</button>
         <button id="btn-dl-json" class="btn" disabled>下載 Audit JSON</button>
       </div>
     </section>
 
+    <details class="card advanced-panel">
+      <summary>進階設定：自訂 PII 規則 JSON 與 Signal QC 門檻</summary>
+      <div class="advanced-body">
+        <div class="advanced-row">
+          <div class="field">
+            <label for="pii-rules-input">載入自訂 PII 規則檔 (<code>pii_rules.json</code>)</label>
+            <input id="pii-rules-input" type="file" accept=".json,application/json" />
+          </div>
+          <div class="rules-meta">
+            <span id="pii-rules-status" class="hint">尚未載入自訂規則檔</span>
+            <button id="btn-clear-rules" class="btn small" type="button" disabled>清除規則</button>
+          </div>
+        </div>
+        <div class="qc-threshold-grid">
+          <div class="field">
+            <label for="qc-flatline-warn">Flatline WARN (%)</label>
+            <input id="qc-flatline-warn" type="number" min="0" max="100" step="0.5" value="3" />
+          </div>
+          <div class="field">
+            <label for="qc-flatline-fail">Flatline FAIL (%)</label>
+            <input id="qc-flatline-fail" type="number" min="0" max="100" step="0.5" value="15" />
+          </div>
+          <div class="field">
+            <label for="qc-clipping-warn">Clipping WARN (%)</label>
+            <input id="qc-clipping-warn" type="number" min="0" max="100" step="0.5" value="1" />
+          </div>
+          <div class="field">
+            <label for="qc-clipping-fail">Clipping FAIL (%)</label>
+            <input id="qc-clipping-fail" type="number" min="0" max="100" step="0.5" value="5" />
+          </div>
+          <div class="field">
+            <label for="qc-mains-warn">50/60 Hz WARN (%)</label>
+            <input id="qc-mains-warn" type="number" min="0" max="100" step="1" value="15" />
+          </div>
+          <div class="field">
+            <label for="qc-mains-fail">50/60 Hz FAIL (%)</label>
+            <input id="qc-mains-fail" type="number" min="0" max="100" step="1" value="35" />
+          </div>
+        </div>
+        <div class="actions">
+          <button id="btn-recheck" class="btn primary" type="button" disabled>套用並重新掃描</button>
+          <button id="btn-reset-qc" class="btn" type="button">重設 QC 預設值</button>
+        </div>
+      </div>
+    </details>
+
     <section id="batch-section" class="card hidden">
       <div class="section-header">
         <h2>檔案佇列 (<span id="batch-count">0</span>)</h2>
         <div class="wave-nav">
           <button id="btn-deid-all" class="btn primary" disabled>批次去識別全部</button>
+          <button id="btn-verify-all" class="btn" disabled>批次驗證全部</button>
+          <button id="btn-dl-batch-zip" class="btn primary" disabled>下載全部 ZIP</button>
           <button id="btn-dl-batch-csv" class="btn" disabled>下載合併 IRB CSV</button>
         </div>
       </div>
       <div id="batch-table"></div>
+    </section>
+
+    <section id="verify-section" class="card hidden">
+      <div class="section-header">
+        <h2>零殘留驗證 (Verify)</h2>
+        <span id="verify-target-hint" class="hint"></span>
+      </div>
+      <div id="verify-result"></div>
     </section>
 
     <section class="grid">
