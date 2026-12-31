@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use crate::date::CivilDate;
 use crate::error::{EdfError, Result};
 use crate::header::EdfHeader;
-use crate::pii::PiiScanner;
+use crate::pii::{CustomRegexRule, PiiScanner};
 use crate::qc::{QcThresholds, SignalQcReport, StreamingQc};
 use crate::tal::{process_tal_slot, TalFinding};
 
@@ -16,6 +16,8 @@ pub struct DeidConfig {
     pub subject_code: String,
     #[serde(default)]
     pub extra_terms: Vec<String>,
+    #[serde(default)]
+    pub custom_regexes: Vec<CustomRegexRule>,
     #[serde(default)]
     pub date_shift_days: Option<i64>,
     #[serde(default)]
@@ -29,6 +31,7 @@ impl Default for DeidConfig {
         Self {
             subject_code: "SUBJ-001".to_string(),
             extra_terms: Vec::new(),
+            custom_regexes: Vec::new(),
             date_shift_days: None,
             keep_start_time: false,
             qc_thresholds: QcThresholds::default(),
@@ -173,7 +176,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 /// Inspect an EDF/EDF+ stream in a single streaming pass (O(single record) RAM).
 pub fn inspect_stream<R: Read>(reader: R, extra_terms: &[String]) -> Result<InspectReport> {
-    inspect_stream_with_thresholds(reader, extra_terms, QcThresholds::default())
+    inspect_stream_with_options(reader, extra_terms, &[], QcThresholds::default())
 }
 
 /// Inspect an EDF/EDF+ stream with custom Signal QC thresholds.
@@ -182,13 +185,32 @@ pub fn inspect_stream_with_thresholds<R: Read>(
     extra_terms: &[String],
     thresholds: QcThresholds,
 ) -> Result<InspectReport> {
+    inspect_stream_with_options(reader, extra_terms, &[], thresholds)
+}
+
+/// Inspect an EDF/EDF+ stream with custom regex PII rules.
+pub fn inspect_stream_with_rules<R: Read>(
+    reader: R,
+    extra_terms: &[String],
+    custom_regexes: &[CustomRegexRule],
+) -> Result<InspectReport> {
+    inspect_stream_with_options(reader, extra_terms, custom_regexes, QcThresholds::default())
+}
+
+/// Inspect an EDF/EDF+ stream with both custom regex PII rules and custom Signal QC thresholds.
+pub fn inspect_stream_with_options<R: Read>(
+    reader: R,
+    extra_terms: &[String],
+    custom_regexes: &[CustomRegexRule],
+    thresholds: QcThresholds,
+) -> Result<InspectReport> {
     let mut hreader = HashingReader::new(reader);
     let header = EdfHeader::read_from(&mut hreader)?;
     let header_terms = header.extract_header_pii_terms();
 
     let mut all_terms = header_terms.clone();
     all_terms.extend(extra_terms.iter().cloned());
-    let scanner = PiiScanner::new(&all_terms);
+    let scanner = PiiScanner::with_rules(&all_terms, custom_regexes)?;
 
     let record_size = header.record_byte_size();
     let mut record_buf = vec![0u8; record_size];
@@ -253,7 +275,7 @@ pub fn deidentify_stream<R: Read, W: Write>(
     let orig_header = EdfHeader::read_from(&mut hreader)?;
     let mut all_terms = orig_header.extract_header_pii_terms();
     all_terms.extend(config.extra_terms.iter().cloned());
-    let scanner = PiiScanner::new(&all_terms);
+    let scanner = PiiScanner::with_rules(&all_terms, &config.custom_regexes)?;
 
     let scrubbed_header = build_scrubbed_header(&orig_header, config);
     scrubbed_header.write_to(&mut hwriter)?;

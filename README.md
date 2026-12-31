@@ -39,6 +39,11 @@ cargo run -p edfshield-cli -- deid ./raw_psg/ -o ./clean_psg/ \
 cargo run -p edfshield-cli -- verify demo_clean.edf \
   --extra-terms "陳小明" \
   --audit-csv irb_mapping.csv
+
+# 7. Batch de-identify using a subject mapping CSV and custom PII regex rules JSON
+cargo run -p edfshield-cli -- deid ./raw_psg/ -o ./clean_psg/ \
+  --batch --mapping-csv subject_map.csv --pii-rules pii_rules.json \
+  --audit-csv batch_mapping.csv
 ```
 
 ## Quick Start (Offline Browser / WASM)

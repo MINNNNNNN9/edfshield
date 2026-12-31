@@ -1,17 +1,22 @@
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::error::{EdfError, Result};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum PiiCategory {
     TaiwanId,
     TaiwanArc,
     Phone,
+    Email,
+    Address,
     Mrn,
     BedNumber,
     Date,
     LabeledName,
     CustomTerm,
+    CustomRegex,
 }
 
 impl PiiCategory {
@@ -20,13 +25,30 @@ impl PiiCategory {
             Self::TaiwanId => "[REDACTED_ID]",
             Self::TaiwanArc => "[REDACTED_ARC]",
             Self::Phone => "[REDACTED_PHONE]",
+            Self::Email => "[REDACTED_EMAIL]",
+            Self::Address => "[REDACTED_ADDR]",
             Self::Mrn => "[REDACTED_MRN]",
             Self::BedNumber => "[REDACTED_BED]",
             Self::Date => "[REDACTED_DATE]",
             Self::LabeledName => "[REDACTED_NAME]",
             Self::CustomTerm => "[REDACTED_TERM]",
+            Self::CustomRegex => "[REDACTED_CUSTOM]",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomRegexRule {
+    pub name: String,
+    pub pattern: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PiiRulesConfig {
+    #[serde(default)]
+    pub extra_terms: Vec<String>,
+    #[serde(default)]
+    pub custom_regexes: Vec<CustomRegexRule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,16 +63,24 @@ pub struct PiiScanner {
     tw_id_re: Regex,
     tw_old_arc_re: Regex,
     phone_re: Regex,
+    email_re: Regex,
+    labeled_addr_re: Regex,
+    tw_addr_re: Regex,
     mrn_re: Regex,
     bed_re: Regex,
     roc_date_re: Regex,
     iso_date_re: Regex,
     labeled_name_re: Regex,
     extra_terms: Vec<String>,
+    custom_regexes: Vec<Regex>,
 }
 
 impl PiiScanner {
     pub fn new(extra_terms: &[String]) -> Self {
+        Self::with_rules(extra_terms, &[]).expect("built-in regexes are valid")
+    }
+
+    pub fn with_rules(extra_terms: &[String], custom_rules: &[CustomRegexRule]) -> Result<Self> {
         let mut cleaned_terms: Vec<String> = extra_terms
             .iter()
             .map(|s| s.trim().to_string())
@@ -60,13 +90,31 @@ impl PiiScanner {
         cleaned_terms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         cleaned_terms.dedup();
 
-        Self {
+        let mut compiled_custom = Vec::with_capacity(custom_rules.len());
+        for rule in custom_rules {
+            let re = Regex::new(&rule.pattern).map_err(|e| {
+                EdfError::InvalidFormat(format!("invalid custom PII regex '{}': {e}", rule.name))
+            })?;
+            compiled_custom.push(re);
+        }
+
+        Ok(Self {
             tw_id_re: Regex::new(r"[A-Za-z][1289]\d{8}").expect("valid tw_id regex"),
             tw_old_arc_re: Regex::new(r"[A-Za-z][A-Da-d]\d{8}").expect("valid tw_old_arc regex"),
             phone_re: Regex::new(
                 r"(?:09\d{2}[-\s]?\d{3}[-\s]?\d{3}|\(0[2-8]\)\s?\d{3,4}[-\s]?\d{4}|0[2-8]-\d{3,4}-\d{4})",
             )
             .expect("valid phone regex"),
+            email_re: Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+                .expect("valid email regex"),
+            labeled_addr_re: Regex::new(
+                r"(?i)(?:地址|住址|院所|醫院|Address|Hospital)\s*[:：]\s*([^\s,，;；]+)",
+            )
+            .expect("valid labeled_addr regex"),
+            tw_addr_re: Regex::new(
+                r"[\p{Han}]{2,3}[縣市][\p{Han}]{1,3}[區鄉鎮市][\p{Han}0-9]{1,12}[路街道段巷弄號樓]+(?:[0-9之\-]+[號樓室]?)*",
+            )
+            .expect("valid tw_addr regex"),
             mrn_re: Regex::new(
                 r"(?i)(?:病歷號|病歷號碼|MRN|Chart\s*No\.?|Patient\s*ID)\s*[:：#]?\s*([A-Za-z0-9][A-Za-z0-9\-]{3,15})",
             )
@@ -84,7 +132,8 @@ impl PiiScanner {
             )
             .expect("valid labeled_name regex"),
             extra_terms: cleaned_terms,
-        }
+            custom_regexes: compiled_custom,
+        })
     }
 
     /// Scan `text` for all non-overlapping PII spans sorted by byte offset.
@@ -140,7 +189,37 @@ impl PiiScanner {
             }
         }
 
-        // 4. Labeled MRN (redact the captured value)
+        // 4. Email addresses
+        for m in self.email_re.find_iter(text) {
+            raw_matches.push(PiiMatch {
+                category: PiiCategory::Email,
+                start: m.start(),
+                end: m.end(),
+                matched_len: m.end() - m.start(),
+            });
+        }
+
+        // 5. Labeled Address / Hospital & Taiwan street addresses
+        for cap in self.labeled_addr_re.captures_iter(text) {
+            if let Some(val) = cap.get(1) {
+                raw_matches.push(PiiMatch {
+                    category: PiiCategory::Address,
+                    start: val.start(),
+                    end: val.end(),
+                    matched_len: val.end() - val.start(),
+                });
+            }
+        }
+        for m in self.tw_addr_re.find_iter(text) {
+            raw_matches.push(PiiMatch {
+                category: PiiCategory::Address,
+                start: m.start(),
+                end: m.end(),
+                matched_len: m.end() - m.start(),
+            });
+        }
+
+        // 6. Labeled MRN (redact the captured value)
         for cap in self.mrn_re.captures_iter(text) {
             if let Some(val) = cap.get(1) {
                 raw_matches.push(PiiMatch {
@@ -152,7 +231,7 @@ impl PiiScanner {
             }
         }
 
-        // 5. Labeled Bed / Room number
+        // 7. Labeled Bed / Room number
         for cap in self.bed_re.captures_iter(text) {
             if let Some(val) = cap.get(1) {
                 raw_matches.push(PiiMatch {
@@ -164,7 +243,7 @@ impl PiiScanner {
             }
         }
 
-        // 6. ROC & Western dates
+        // 8. ROC & Western dates
         for m in self.roc_date_re.find_iter(text) {
             raw_matches.push(PiiMatch {
                 category: PiiCategory::Date,
@@ -184,7 +263,7 @@ impl PiiScanner {
             }
         }
 
-        // 7. Labeled Chinese/English name
+        // 9. Labeled Chinese/English name
         for cap in self.labeled_name_re.captures_iter(text) {
             if let Some(val) = cap.get(1) {
                 raw_matches.push(PiiMatch {
@@ -196,7 +275,7 @@ impl PiiScanner {
             }
         }
 
-        // 8. Dynamic extra terms (case-insensitive for ASCII, exact for UTF-8)
+        // 10. Dynamic extra terms (case-insensitive for ASCII, exact for UTF-8)
         if !self.extra_terms.is_empty() {
             let text_lower = text.to_lowercase();
             let same_byte_mapping = text_lower.len() == text.len();
@@ -230,6 +309,20 @@ impl PiiScanner {
                         });
                         search_from = end;
                     }
+                }
+            }
+        }
+
+        // 11. User-supplied custom regex rules
+        for re in &self.custom_regexes {
+            for m in re.find_iter(text) {
+                if m.end() > m.start() {
+                    raw_matches.push(PiiMatch {
+                        category: PiiCategory::CustomRegex,
+                        start: m.start(),
+                        end: m.end(),
+                        matched_len: m.end() - m.start(),
+                    });
                 }
             }
         }
@@ -427,5 +520,35 @@ mod tests {
 
         let eq = scanner.redact_equal_bytes(note, &matches);
         assert_eq!(eq.len(), note.len());
+    }
+
+    #[test]
+    fn test_scanner_email_address_and_custom_regex() {
+        let custom = vec![CustomRegexRule {
+            name: "ward_badge".into(),
+            pattern: r"NTUH-SLEEP-\d{4}".into(),
+        }];
+        let scanner = PiiScanner::with_rules(&[], &custom).unwrap();
+        let note =
+            "聯絡 chen.ming@hospital.org.tw 地址:台北市中正區中山南路7號 編號 NTUH-SLEEP-4021";
+        let matches = scanner.scan(note);
+        let cats: Vec<PiiCategory> = matches.iter().map(|m| m.category).collect();
+        assert!(cats.contains(&PiiCategory::Email));
+        assert!(cats.contains(&PiiCategory::Address));
+        assert!(cats.contains(&PiiCategory::CustomRegex));
+
+        let redacted = scanner.redact_readable(note, &matches);
+        assert!(!redacted.contains("chen.ming@hospital.org.tw"));
+        assert!(!redacted.contains("中山南路7號"));
+        assert!(!redacted.contains("NTUH-SLEEP-4021"));
+    }
+
+    #[test]
+    fn test_scanner_rejects_invalid_custom_regex() {
+        let bad = vec![CustomRegexRule {
+            name: "broken".into(),
+            pattern: "[unclosed".into(),
+        }];
+        assert!(PiiScanner::with_rules(&[], &bad).is_err());
     }
 }

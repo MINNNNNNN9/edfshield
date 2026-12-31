@@ -37,6 +37,11 @@ cargo run -p edfshield-cli -- deid ./raw_psg/ -o ./clean_psg/ \
 cargo run -p edfshield-cli -- verify demo_clean.edf \
   --extra-terms "陳小明" \
   --audit-csv irb_mapping.csv
+
+# 使用受試者 CSV 對照表與自訂 PII Regex 規則檔進行批次去識別化
+cargo run -p edfshield-cli -- deid ./raw_psg/ -o ./clean_psg/ \
+  --batch --mapping-csv subject_map.csv --pii-rules pii_rules.json \
+  --audit-csv batch_mapping.csv
 ```
 
 ## 快速上手（瀏覽器 WASM 離線版）

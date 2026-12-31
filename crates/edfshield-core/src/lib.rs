@@ -2,6 +2,7 @@ pub mod date;
 pub mod deid;
 pub mod error;
 pub mod header;
+pub mod mapping;
 pub mod pii;
 pub mod qc;
 pub mod synthetic;
@@ -11,12 +12,14 @@ pub mod waveform;
 
 pub use date::CivilDate;
 pub use deid::{
-    deidentify_stream, format_audit_csv, inspect_stream, inspect_stream_with_thresholds,
-    DeidConfig, DeidReport, InspectReport,
+    deidentify_stream, format_audit_csv, inspect_stream, inspect_stream_with_options,
+    inspect_stream_with_rules, inspect_stream_with_thresholds, DeidConfig, DeidReport,
+    InspectReport,
 };
 pub use error::{EdfError, Result};
 pub use header::{EdfHeader, SignalHeader};
-pub use pii::{PiiCategory, PiiMatch, PiiScanner};
+pub use mapping::{find_mapping_for_path, parse_batch_mapping_csv, BatchMappingRow};
+pub use pii::{CustomRegexRule, PiiCategory, PiiMatch, PiiRulesConfig, PiiScanner};
 pub use qc::{ChannelQc, QcStatus, QcThresholds, SignalQcReport};
 pub use synthetic::generate_demo_psg;
 pub use tal::{encode_tal_slot, process_tal_slot, TalFinding};
