@@ -8,8 +8,8 @@ use clap::{Parser, Subcommand};
 use edfshield_core::{
     deidentify_stream, find_mapping_for_path, format_audit_csv, generate_demo_psg,
     inspect_stream_with_options, parse_audit_csv, parse_batch_mapping_csv, verify_stream,
-    AuditCsvEntry, CustomRegexRule, DeidConfig, DeidReport, PiiRulesConfig, QcStatus, QcThresholds,
-    VerifyConfig,
+    AuditCsvEntry, CustomRegexRule, DeidConfig, DeidReport, FileFormat, PiiRulesConfig, QcStatus,
+    QcThresholds, VerifyConfig,
 };
 
 #[derive(Parser)]
@@ -272,13 +272,15 @@ fn run_inspect(
 
     println!("=== EDFShield Inspect: {} ===", input.display());
     println!("SHA-256      : {}", report.input_sha256);
+    let fmt_label = match (report.header.format, report.header.is_edf_plus) {
+        (FileFormat::Bdf, true) => "BDF+",
+        (FileFormat::Bdf, false) => "BDF",
+        (FileFormat::Edf, true) => "EDF+",
+        (FileFormat::Edf, false) => "EDF",
+    };
     println!(
         "Format       : {} ({} bytes, {} records x {}s = {:.1}s)",
-        if report.header.is_edf_plus {
-            "EDF+"
-        } else {
-            "EDF"
-        },
+        fmt_label,
         report.total_bytes,
         report.header.num_records,
         report.header.record_duration,
@@ -425,7 +427,7 @@ fn run_batch_deid(
     };
     let edf_files = list_edf_files(input_dir)?;
     if edf_files.is_empty() {
-        return Err(format!("no .edf files found in {}", input_dir.display()).into());
+        return Err(format!("no .edf/.bdf files found in {}", input_dir.display()).into());
     }
 
     let base_prefix =
@@ -459,16 +461,24 @@ fn run_batch_deid(
         file_terms.sort();
         file_terms.dedup();
 
+        let out_ext = if src_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("bdf"))
+        {
+            "bdf"
+        } else {
+            "edf"
+        };
         // Avoid clobbering output files when multiple longitudinal visits share the same subject_code
         let count = code_counts.entry(code.clone()).or_insert(0);
         *count += 1;
         let out_filename = if *count == 1 {
-            format!("{code}.edf")
+            format!("{code}.{out_ext}")
         } else {
-            format!("{code}_{count}.edf")
+            format!("{code}_{count}.{out_ext}")
         };
         let dst_path = output_dir.join(out_filename);
-
         let cfg = DeidConfig {
             subject_code: code.clone(),
             extra_terms: file_terms,
@@ -584,7 +594,7 @@ fn run_batch_verify(
     }
     let edf_files = list_edf_files(input_dir)?;
     if edf_files.is_empty() {
-        return Err(format!("no .edf files found in {}", input_dir.display()).into());
+        return Err(format!("no .edf/.bdf files found in {}", input_dir.display()).into());
     }
 
     let audit_entries = load_audit_csv(audit_csv)?;
@@ -650,7 +660,9 @@ fn list_edf_files(dir: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
             p.is_file()
                 && p.extension()
                     .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("edf"))
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("edf") || ext.eq_ignore_ascii_case("bdf")
+                    })
         })
         .collect();
     edf_files.sort();

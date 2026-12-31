@@ -2,7 +2,7 @@ use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
 
-use crate::header::EdfHeader;
+use crate::header::{decode_i24_le, EdfHeader, FileFormat};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -104,6 +104,7 @@ struct ChannelAccumulator {
     label: String,
     physical_dimension: String,
     sample_rate_hz: f64,
+    format: FileFormat,
     digital_min: i32,
     digital_max: i32,
     physical_min: f64,
@@ -111,10 +112,10 @@ struct ChannelAccumulator {
     total_samples: u64,
     flatline_samples: u64,
     clipping_samples: u64,
-    prev_sample: Option<i16>,
+    prev_sample: Option<i32>,
     run_len: u64,
-    min_digital: i16,
-    max_digital: i16,
+    min_digital: i32,
+    max_digital: i32,
     // Windowed O(1) mains noise (50 Hz / 60 Hz) tracking
     window_len: usize,
     win_count: usize,
@@ -126,52 +127,65 @@ struct ChannelAccumulator {
 }
 
 impl ChannelAccumulator {
+    fn feed_sample(&mut self, sample: i32, flatline_run_threshold: u64, track_mains: bool) {
+        self.total_samples += 1;
+        if sample < self.min_digital {
+            self.min_digital = sample;
+        }
+        if sample > self.max_digital {
+            self.max_digital = sample;
+        }
+
+        if sample <= self.digital_min || sample >= self.digital_max {
+            self.clipping_samples += 1;
+        }
+
+        if self.prev_sample == Some(sample) {
+            self.run_len += 1;
+            if self.run_len == flatline_run_threshold {
+                self.flatline_samples += flatline_run_threshold;
+            } else if self.run_len > flatline_run_threshold {
+                self.flatline_samples += 1;
+            }
+        } else {
+            self.prev_sample = Some(sample);
+            self.run_len = 1;
+        }
+
+        if track_mains {
+            let x = f64::from(sample);
+            self.win_sum += x;
+            self.win_sum_sq += x * x;
+            if let Some(ref mut g50) = self.mains_50 {
+                g50.push(x);
+            }
+            if let Some(ref mut g60) = self.mains_60 {
+                g60.push(x);
+            }
+            self.win_count += 1;
+            if self.win_count >= self.window_len {
+                self.flush_window();
+            }
+        }
+    }
+
     fn feed_bytes(&mut self, bytes: &[u8]) {
         // Minimum consecutive identical samples to count as electrode detachment / flatline:
         // ~0.5 seconds (at least 4 samples)
         let flatline_run_threshold = ((self.sample_rate_hz * 0.5).round() as u64).max(4);
         let track_mains = self.mains_50.is_some() || self.mains_60.is_some();
 
-        for &[b0, b1] in bytes.as_chunks::<2>().0 {
-            let sample = i16::from_le_bytes([b0, b1]);
-            self.total_samples += 1;
-            if sample < self.min_digital {
-                self.min_digital = sample;
-            }
-            if sample > self.max_digital {
-                self.max_digital = sample;
-            }
-
-            let s32 = i32::from(sample);
-            if s32 <= self.digital_min || s32 >= self.digital_max {
-                self.clipping_samples += 1;
-            }
-
-            if self.prev_sample == Some(sample) {
-                self.run_len += 1;
-                if self.run_len == flatline_run_threshold {
-                    self.flatline_samples += flatline_run_threshold;
-                } else if self.run_len > flatline_run_threshold {
-                    self.flatline_samples += 1;
+        match self.format {
+            FileFormat::Edf => {
+                for &[b0, b1] in bytes.as_chunks::<2>().0 {
+                    let sample = i32::from(i16::from_le_bytes([b0, b1]));
+                    self.feed_sample(sample, flatline_run_threshold, track_mains);
                 }
-            } else {
-                self.prev_sample = Some(sample);
-                self.run_len = 1;
             }
-
-            if track_mains {
-                let x = f64::from(sample);
-                self.win_sum += x;
-                self.win_sum_sq += x * x;
-                if let Some(ref mut g50) = self.mains_50 {
-                    g50.push(x);
-                }
-                if let Some(ref mut g60) = self.mains_60 {
-                    g60.push(x);
-                }
-                self.win_count += 1;
-                if self.win_count >= self.window_len {
-                    self.flush_window();
+            FileFormat::Bdf => {
+                for &[b0, b1, b2] in bytes.as_chunks::<3>().0 {
+                    let sample = decode_i24_le(b0, b1, b2);
+                    self.feed_sample(sample, flatline_run_threshold, track_mains);
                 }
             }
         }
@@ -227,7 +241,7 @@ impl ChannelAccumulator {
             .max(mains_60hz_ratio.unwrap_or(0.0));
 
         let d_span = (self.digital_max - self.digital_min) as f64;
-        let to_phys = |d: i16| {
+        let to_phys = |d: i32| {
             if d_span.abs() < f64::EPSILON {
                 f64::from(d)
             } else {
@@ -303,6 +317,7 @@ impl StreamingQc {
                     label: s.label.clone(),
                     physical_dimension: s.physical_dimension.clone(),
                     sample_rate_hz: fs,
+                    format: header.format,
                     digital_min: s.digital_min,
                     digital_max: s.digital_max,
                     physical_min: s.physical_min,
@@ -312,8 +327,8 @@ impl StreamingQc {
                     clipping_samples: 0,
                     prev_sample: None,
                     run_len: 0,
-                    min_digital: i16::MAX,
-                    max_digital: i16::MIN,
+                    min_digital: i32::MAX,
+                    max_digital: i32::MIN,
                     window_len,
                     win_count: 0,
                     win_sum: 0.0,
@@ -338,7 +353,7 @@ impl StreamingQc {
         let mut offset = 0usize;
         let mut acc_idx = 0usize;
         for sig in &header.signals {
-            let nbytes = sig.bytes_per_record();
+            let nbytes = sig.bytes_per_record_for(header.format);
             let slice = &record_buf[offset..offset + nbytes];
             offset += nbytes;
             if !sig.is_annotation() {
@@ -383,6 +398,7 @@ mod tests {
 
     fn make_single_channel_header(fs: usize, num_records: i64) -> EdfHeader {
         EdfHeader {
+            format: FileFormat::Edf,
             version: "0".into(),
             patient_id: "SUBJ X X X".into(),
             recording_id: "Startdate 01-JAN-1985 X X X".into(),

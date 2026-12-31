@@ -6,6 +6,39 @@ use crate::error::{EdfError, Result};
 
 pub const MAIN_HEADER_BYTES: usize = 256;
 pub const SIGNAL_HEADER_BYTES: usize = 256;
+pub const BDF_MAGIC: [u8; 8] = [0xFF, b'B', b'I', b'O', b'S', b'E', b'M', b'I'];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FileFormat {
+    #[default]
+    Edf,
+    Bdf,
+}
+
+impl FileFormat {
+    pub fn bytes_per_sample(self) -> usize {
+        match self {
+            Self::Edf => 2,
+            Self::Bdf => 3,
+        }
+    }
+}
+
+/// Decode a 24-bit signed little-endian BDF sample with sign extension into `i32`.
+#[inline]
+pub fn decode_i24_le(b0: u8, b1: u8, b2: u8) -> i32 {
+    let sign = if b2 & 0x80 != 0 { 0xFF } else { 0x00 };
+    i32::from_le_bytes([b0, b1, b2, sign])
+}
+
+/// Encode a signed integer clamped to 24-bit two's complement range as 3 little-endian bytes.
+#[inline]
+pub fn encode_i24_le(val: i32) -> [u8; 3] {
+    let clamped = val.clamp(-(1 << 23), (1 << 23) - 1);
+    let b = clamped.to_le_bytes();
+    [b[0], b[1], b[2]]
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SignalHeader {
@@ -23,11 +56,15 @@ pub struct SignalHeader {
 
 impl SignalHeader {
     pub fn is_annotation(&self) -> bool {
-        self.label.trim() == "EDF Annotations"
+        matches!(self.label.trim(), "EDF Annotations" | "BDF Annotations")
     }
 
     pub fn bytes_per_record(&self) -> usize {
         self.samples_per_record * 2
+    }
+
+    pub fn bytes_per_record_for(&self, format: FileFormat) -> usize {
+        self.samples_per_record * format.bytes_per_sample()
     }
 
     pub fn sample_rate(&self, record_duration_sec: f64) -> f64 {
@@ -39,6 +76,10 @@ impl SignalHeader {
     }
 
     pub fn digital_to_physical(&self, raw: i16) -> f64 {
+        self.digital_to_physical_i32(i32::from(raw))
+    }
+
+    pub fn digital_to_physical_i32(&self, raw: i32) -> f64 {
         let d_span = (self.digital_max - self.digital_min) as f64;
         if d_span.abs() < f64::EPSILON {
             return f64::from(raw);
@@ -50,6 +91,8 @@ impl SignalHeader {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EdfHeader {
+    #[serde(default)]
+    pub format: FileFormat,
     pub version: String,
     pub patient_id: String,
     pub recording_id: String,
@@ -67,13 +110,18 @@ impl EdfHeader {
         let mut main_buf = [0u8; MAIN_HEADER_BYTES];
         reader.read_exact(&mut main_buf)?;
 
-        let version = read_ascii(&main_buf[0..8]);
-        if version.trim() != "0" {
-            return Err(EdfError::InvalidHeader(format!(
-                "unsupported EDF version: '{}'",
-                version.trim()
-            )));
-        }
+        let (format, version) = if main_buf[0..8] == BDF_MAGIC {
+            (FileFormat::Bdf, "BIOSEMI".to_string())
+        } else {
+            let v = read_ascii(&main_buf[0..8]);
+            if v.trim() != "0" {
+                return Err(EdfError::InvalidHeader(format!(
+                    "unsupported EDF/BDF version: '{}'",
+                    v.trim()
+                )));
+            }
+            (FileFormat::Edf, v.trim().to_string())
+        };
 
         let patient_id = read_ascii(&main_buf[8..88]);
         let recording_id = read_ascii(&main_buf[88..168]);
@@ -155,7 +203,8 @@ impl EdfHeader {
         }
 
         Ok(Self {
-            version: version.trim().to_string(),
+            format,
+            version,
             patient_id: patient_id.trim_end().to_string(),
             recording_id: recording_id.trim_end().to_string(),
             start_date: start_date.trim().to_string(),
@@ -173,7 +222,11 @@ impl EdfHeader {
         let total = MAIN_HEADER_BYTES + ns * SIGNAL_HEADER_BYTES;
         let mut out = Vec::with_capacity(total);
 
-        push_padded(&mut out, &self.version, 8);
+        if self.format == FileFormat::Bdf {
+            out.extend_from_slice(&BDF_MAGIC);
+        } else {
+            push_padded(&mut out, &self.version, 8);
+        }
         push_padded(&mut out, &self.patient_id, 80);
         push_padded(&mut out, &self.recording_id, 80);
         push_padded(&mut out, &self.start_date, 8);
@@ -226,13 +279,20 @@ impl EdfHeader {
     }
 
     pub fn is_edf_plus(&self) -> bool {
-        self.reserved.starts_with("EDF+C") || self.reserved.starts_with("EDF+D")
+        self.reserved.starts_with("EDF+C")
+            || self.reserved.starts_with("EDF+D")
+            || self.reserved.starts_with("BDF+C")
+            || self.reserved.starts_with("BDF+D")
+    }
+
+    pub fn is_bdf(&self) -> bool {
+        self.format == FileFormat::Bdf
     }
 
     pub fn record_byte_size(&self) -> usize {
         self.signals
             .iter()
-            .map(SignalHeader::bytes_per_record)
+            .map(|s| s.bytes_per_record_for(self.format))
             .sum()
     }
 
@@ -248,7 +308,7 @@ impl EdfHeader {
     pub fn extract_header_pii_terms(&self) -> Vec<String> {
         let mut terms = Vec::new();
 
-        // EDF+ patient_id format: <code> <sex> <birthdate> <name> [extra...]
+        // EDF+/BDF+ patient_id format: <code> <sex> <birthdate> <name> [extra...]
         let p_tokens: Vec<&str> = self.patient_id.split_whitespace().collect();
         for (idx, tok) in p_tokens.iter().enumerate() {
             let t = tok.trim();
@@ -268,7 +328,7 @@ impl EdfHeader {
             }
         }
 
-        // EDF+ recording_id format: Startdate <dd-MMM-yyyy> <admincode> <technician> <equipment>
+        // EDF+/BDF+ recording_id format: Startdate <dd-MMM-yyyy> <admincode> <technician> <equipment>
         let r_tokens: Vec<&str> = self.recording_id.split_whitespace().collect();
         for (idx, tok) in r_tokens.iter().enumerate() {
             let t = tok.trim();
@@ -341,6 +401,7 @@ mod tests {
     #[test]
     fn test_header_roundtrip() {
         let header = EdfHeader {
+            format: FileFormat::Edf,
             version: "0".into(),
             patient_id: "TW998877 M 15-MAY-1982 Chen_XiaoMing".into(),
             recording_id: "Startdate 15-NOV-2025 PSG-2025-881 Tech_Lin PSG_Alice6".into(),
@@ -372,5 +433,13 @@ mod tests {
         let terms = parsed.extract_header_pii_terms();
         assert!(terms.contains(&"Chen_XiaoMing".to_string()));
         assert!(terms.contains(&"Tech_Lin".to_string()));
+    }
+
+    #[test]
+    fn test_i24_sign_extension_roundtrip() {
+        for v in [-(1 << 23), -123456, -1, 0, 1, 123456, (1 << 23) - 1] {
+            let [b0, b1, b2] = encode_i24_le(v);
+            assert_eq!(decode_i24_le(b0, b1, b2), v);
+        }
     }
 }

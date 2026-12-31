@@ -3,7 +3,7 @@ use std::io::Cursor;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-use crate::header::EdfHeader;
+use crate::header::{decode_i24_le, EdfHeader, FileFormat};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelWaveform {
@@ -58,7 +58,7 @@ pub fn extract_waveform_epoch(
     let mut off = 0usize;
     for s in &header.signals {
         sig_offsets.push(off);
-        off += s.bytes_per_record();
+        off += s.bytes_per_record_for(header.format);
     }
 
     let mut channels = Vec::new();
@@ -66,17 +66,28 @@ pub fn extract_waveform_epoch(
         if sig.is_annotation() {
             continue;
         }
+        let sig_bytes = sig.bytes_per_record_for(header.format);
         let mut raw_samples: Vec<f64> = Vec::new();
         for r in start_rec..end_rec {
             let rec_base = data_start + r * record_size;
             let sig_base = rec_base + sig_offsets[sig_idx];
-            let sig_end = sig_base + sig.bytes_per_record();
+            let sig_end = sig_base + sig_bytes;
             if sig_end > edf_bytes.len() {
                 break;
             }
-            for &[b0, b1] in edf_bytes[sig_base..sig_end].as_chunks::<2>().0 {
-                let d = i16::from_le_bytes([b0, b1]);
-                raw_samples.push(sig.digital_to_physical(d));
+            match header.format {
+                FileFormat::Edf => {
+                    for &[b0, b1] in edf_bytes[sig_base..sig_end].as_chunks::<2>().0 {
+                        let d = i16::from_le_bytes([b0, b1]);
+                        raw_samples.push(sig.digital_to_physical(d));
+                    }
+                }
+                FileFormat::Bdf => {
+                    for &[b0, b1, b2] in edf_bytes[sig_base..sig_end].as_chunks::<3>().0 {
+                        let d = decode_i24_le(b0, b1, b2);
+                        raw_samples.push(sig.digital_to_physical_i32(d));
+                    }
+                }
             }
         }
 
