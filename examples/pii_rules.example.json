@@ -1,0 +1,16 @@
+{
+  "extra_terms": [
+    "陳小明",
+    "林美玲"
+  ],
+  "custom_regexes": [
+    {
+      "name": "hospital_study_id",
+      "pattern": "PSG-\\d{4}-\\d{3}"
+    },
+    {
+      "name": "ward_chart_code",
+      "pattern": "CHART-[A-Z0-9]{4,8}"
+    }
+  ]
+}
