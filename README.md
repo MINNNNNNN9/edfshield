@@ -34,6 +34,11 @@ cargo run -p edfshield-cli -- deid demo_psg.edf -o demo_clean.edf \
 # 5. Batch de-identify an entire folder with date shifting (-365 days)
 cargo run -p edfshield-cli -- deid ./raw_psg/ -o ./clean_psg/ \
   --batch --date-shift=-365 --audit-csv batch_mapping.csv
+
+# 6. Independently verify zero residual PII and SHA-256 integrity (returns non-zero exit code on failure)
+cargo run -p edfshield-cli -- verify demo_clean.edf \
+  --extra-terms "陳小明" \
+  --audit-csv irb_mapping.csv
 ```
 
 ## Quick Start (Offline Browser / WASM)

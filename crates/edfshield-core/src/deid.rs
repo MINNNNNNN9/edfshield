@@ -91,14 +91,14 @@ pub struct DeidReport {
     pub qc: SignalQcReport,
 }
 
-struct HashingReader<R> {
+pub(crate) struct HashingReader<R> {
     inner: R,
     hasher: Sha256,
     bytes_read: u64,
 }
 
 impl<R: Read> HashingReader<R> {
-    fn new(inner: R) -> Self {
+    pub(crate) fn new(inner: R) -> Self {
         Self {
             inner,
             hasher: Sha256::new(),
@@ -106,7 +106,7 @@ impl<R: Read> HashingReader<R> {
         }
     }
 
-    fn finalize(self) -> (String, u64) {
+    pub(crate) fn finalize(self) -> (String, u64) {
         let digest = self.hasher.finalize();
         (hex_encode(&digest), self.bytes_read)
     }
@@ -405,7 +405,7 @@ fn csv_escape(s: &str) -> String {
     }
 }
 
-fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<bool> {
+pub(crate) fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<bool> {
     if buf.is_empty() {
         return Ok(false);
     }

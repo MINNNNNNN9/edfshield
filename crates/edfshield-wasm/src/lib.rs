@@ -2,7 +2,7 @@ use std::io::Cursor;
 
 use edfshield_core::{
     deidentify_stream, extract_waveform_epoch, format_audit_csv, generate_demo_psg, inspect_stream,
-    DeidConfig,
+    verify_stream, DeidConfig, VerifyConfig,
 };
 use wasm_bindgen::prelude::*;
 
@@ -72,6 +72,19 @@ pub fn deidentify_edf(
         report_json,
         audit_csv,
     })
+}
+
+/// Verify a de-identified EDF/EDF+ byte buffer and return JSON (`VerifyReport`).
+#[wasm_bindgen]
+pub fn verify_edf(bytes: &[u8], config_json: &str) -> Result<String, JsValue> {
+    let config: VerifyConfig = if config_json.trim().is_empty() {
+        VerifyConfig::default()
+    } else {
+        serde_json::from_str(config_json).map_err(|e| JsValue::from_str(&e.to_string()))?
+    };
+    let report = verify_stream(Cursor::new(bytes), &config)
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    serde_json::to_string(&report).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
 /// Extract Min-Max downsampled waveform envelope for a time window as JSON.
