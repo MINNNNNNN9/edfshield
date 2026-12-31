@@ -4,12 +4,32 @@ use serde::{Deserialize, Serialize};
 
 use crate::header::{decode_i24_le, EdfHeader, FileFormat};
 
+const MAX_ANOMALY_SEGMENTS_PER_CHANNEL: usize = 500;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum QcStatus {
     Pass,
     Warn,
     Fail,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum QcAnomalyKind {
+    Flatline,
+    Clipping,
+    Mains50Hz,
+    Mains60Hz,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QcAnomalySegment {
+    pub kind: QcAnomalyKind,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub severity: QcStatus,
+    pub peak_ratio: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -50,6 +70,8 @@ pub struct ChannelQc {
     pub min_physical: f64,
     pub max_physical: f64,
     pub status: QcStatus,
+    #[serde(default)]
+    pub anomalies: Vec<QcAnomalySegment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,15 +109,19 @@ impl GoertzelMonitor {
         self.s1 = s0;
     }
 
-    fn finish_window(&mut self, n: usize) {
-        if n > 0 {
+    fn finish_window(&mut self, n: usize) -> f64 {
+        let win_energy = if n > 0 {
             let power =
                 (self.s1 * self.s1 + self.s2 * self.s2 - self.coeff * self.s1 * self.s2).max(0.0);
             // Parseval scaling for two-sided real sinusoid energy in time domain: 2 * |X(f)|^2 / N
-            self.energy_accum += 2.0 * power / (n as f64);
-        }
+            2.0 * power / (n as f64)
+        } else {
+            0.0
+        };
+        self.energy_accum += win_energy;
         self.s1 = 0.0;
         self.s2 = 0.0;
+        win_energy
     }
 }
 
@@ -124,11 +150,19 @@ struct ChannelAccumulator {
     total_ac_energy: f64,
     mains_50: Option<GoertzelMonitor>,
     mains_60: Option<GoertzelMonitor>,
+    // Per-record anomaly tracking
+    rec_samples: u64,
+    rec_flatline_samples: u64,
+    rec_clipping_samples: u64,
+    rec_peak_50hz: f64,
+    rec_peak_60hz: f64,
+    anomalies: Vec<QcAnomalySegment>,
 }
 
 impl ChannelAccumulator {
     fn feed_sample(&mut self, sample: i32, flatline_run_threshold: u64, track_mains: bool) {
         self.total_samples += 1;
+        self.rec_samples += 1;
         if sample < self.min_digital {
             self.min_digital = sample;
         }
@@ -138,14 +172,17 @@ impl ChannelAccumulator {
 
         if sample <= self.digital_min || sample >= self.digital_max {
             self.clipping_samples += 1;
+            self.rec_clipping_samples += 1;
         }
 
         if self.prev_sample == Some(sample) {
             self.run_len += 1;
             if self.run_len == flatline_run_threshold {
                 self.flatline_samples += flatline_run_threshold;
+                self.rec_flatline_samples += flatline_run_threshold.min(self.rec_samples);
             } else if self.run_len > flatline_run_threshold {
                 self.flatline_samples += 1;
+                self.rec_flatline_samples += 1;
             }
         } else {
             self.prev_sample = Some(sample);
@@ -169,7 +206,19 @@ impl ChannelAccumulator {
         }
     }
 
-    fn feed_bytes(&mut self, bytes: &[u8]) {
+    fn feed_bytes(
+        &mut self,
+        bytes: &[u8],
+        rec_start_sec: f64,
+        rec_end_sec: f64,
+        thresholds: QcThresholds,
+    ) {
+        self.rec_samples = 0;
+        self.rec_flatline_samples = 0;
+        self.rec_clipping_samples = 0;
+        self.rec_peak_50hz = 0.0;
+        self.rec_peak_60hz = 0.0;
+
         // Minimum consecutive identical samples to count as electrode detachment / flatline:
         // ~0.5 seconds (at least 4 samples)
         let flatline_run_threshold = ((self.sample_rate_hz * 0.5).round() as u64).max(4);
@@ -189,6 +238,107 @@ impl ChannelAccumulator {
                 }
             }
         }
+
+        if self.rec_samples > 0 {
+            let rec_total = self.rec_samples as f64;
+            let flat_ratio = (self.rec_flatline_samples as f64 / rec_total).min(1.0);
+            let clip_ratio = (self.rec_clipping_samples as f64 / rec_total).min(1.0);
+
+            if flat_ratio >= thresholds.flatline_warn {
+                let sev = if flat_ratio >= thresholds.flatline_fail {
+                    QcStatus::Fail
+                } else {
+                    QcStatus::Warn
+                };
+                self.record_anomaly(
+                    QcAnomalyKind::Flatline,
+                    rec_start_sec,
+                    rec_end_sec,
+                    sev,
+                    flat_ratio,
+                );
+            }
+
+            if clip_ratio >= thresholds.clipping_warn {
+                let sev = if clip_ratio >= thresholds.clipping_fail {
+                    QcStatus::Fail
+                } else {
+                    QcStatus::Warn
+                };
+                self.record_anomaly(
+                    QcAnomalyKind::Clipping,
+                    rec_start_sec,
+                    rec_end_sec,
+                    sev,
+                    clip_ratio,
+                );
+            }
+
+            if self.rec_peak_50hz >= thresholds.mains_noise_warn {
+                let sev = if self.rec_peak_50hz >= thresholds.mains_noise_fail {
+                    QcStatus::Fail
+                } else {
+                    QcStatus::Warn
+                };
+                self.record_anomaly(
+                    QcAnomalyKind::Mains50Hz,
+                    rec_start_sec,
+                    rec_end_sec,
+                    sev,
+                    self.rec_peak_50hz,
+                );
+            }
+
+            if self.rec_peak_60hz >= thresholds.mains_noise_warn {
+                let sev = if self.rec_peak_60hz >= thresholds.mains_noise_fail {
+                    QcStatus::Fail
+                } else {
+                    QcStatus::Warn
+                };
+                self.record_anomaly(
+                    QcAnomalyKind::Mains60Hz,
+                    rec_start_sec,
+                    rec_end_sec,
+                    sev,
+                    self.rec_peak_60hz,
+                );
+            }
+        }
+    }
+
+    fn record_anomaly(
+        &mut self,
+        kind: QcAnomalyKind,
+        start_sec: f64,
+        end_sec: f64,
+        severity: QcStatus,
+        ratio: f64,
+    ) {
+        if let Some(existing) = self
+            .anomalies
+            .iter_mut()
+            .rev()
+            .find(|seg| seg.kind == kind && (seg.end_sec - start_sec).abs() <= 1e-6)
+        {
+            existing.end_sec = end_sec;
+            if severity == QcStatus::Fail {
+                existing.severity = QcStatus::Fail;
+            }
+            if ratio > existing.peak_ratio {
+                existing.peak_ratio = ratio;
+            }
+            return;
+        }
+
+        if self.anomalies.len() < MAX_ANOMALY_SEGMENTS_PER_CHANNEL {
+            self.anomalies.push(QcAnomalySegment {
+                kind,
+                start_sec,
+                end_sec,
+                severity,
+                peak_ratio: ratio,
+            });
+        }
     }
 
     fn flush_window(&mut self) {
@@ -202,10 +352,22 @@ impl ChannelAccumulator {
         self.total_ac_energy += ac_energy;
 
         if let Some(ref mut g50) = self.mains_50 {
-            g50.finish_window(n);
+            let e50 = g50.finish_window(n);
+            if ac_energy > f64::EPSILON {
+                let r50 = (e50 / ac_energy).clamp(0.0, 1.0);
+                if r50 > self.rec_peak_50hz {
+                    self.rec_peak_50hz = r50;
+                }
+            }
         }
         if let Some(ref mut g60) = self.mains_60 {
-            g60.finish_window(n);
+            let e60 = g60.finish_window(n);
+            if ac_energy > f64::EPSILON {
+                let r60 = (e60 / ac_energy).clamp(0.0, 1.0);
+                if r60 > self.rec_peak_60hz {
+                    self.rec_peak_60hz = r60;
+                }
+            }
         }
         self.win_count = 0;
         self.win_sum = 0.0;
@@ -270,6 +432,9 @@ impl ChannelAccumulator {
             QcStatus::Pass
         };
 
+        self.anomalies
+            .sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+
         ChannelQc {
             index: self.index,
             label: self.label,
@@ -283,6 +448,7 @@ impl ChannelAccumulator {
             min_physical,
             max_physical,
             status,
+            anomalies: self.anomalies,
         }
     }
 }
@@ -336,6 +502,12 @@ impl StreamingQc {
                     total_ac_energy: 0.0,
                     mains_50,
                     mains_60,
+                    rec_samples: 0,
+                    rec_flatline_samples: 0,
+                    rec_clipping_samples: 0,
+                    rec_peak_50hz: 0.0,
+                    rec_peak_60hz: 0.0,
+                    anomalies: Vec::new(),
                 }
             })
             .collect();
@@ -349,7 +521,11 @@ impl StreamingQc {
     }
 
     pub fn feed_record(&mut self, header: &EdfHeader, record_buf: &[u8]) {
+        let rec_start_sec = self.total_records as f64 * self.record_duration;
+        let rec_end_sec = (self.total_records + 1) as f64 * self.record_duration;
         self.total_records += 1;
+        let thresholds = self.thresholds;
+
         let mut offset = 0usize;
         let mut acc_idx = 0usize;
         for sig in &header.signals {
@@ -358,7 +534,7 @@ impl StreamingQc {
             offset += nbytes;
             if !sig.is_annotation() {
                 if let Some(acc) = self.accumulators.get_mut(acc_idx) {
-                    acc.feed_bytes(slice);
+                    acc.feed_bytes(slice, rec_start_sec, rec_end_sec, thresholds);
                 }
                 acc_idx += 1;
             }
@@ -393,6 +569,10 @@ impl StreamingQc {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
+    use crate::{generate_demo_psg, inspect_stream};
+
     use super::*;
     use crate::header::{SignalHeader, MAIN_HEADER_BYTES, SIGNAL_HEADER_BYTES};
 
@@ -444,8 +624,9 @@ mod tests {
         assert_eq!(ch.status, QcStatus::Pass);
         assert!(ch.mains_50hz_ratio.unwrap() < 0.01);
         assert!(ch.mains_60hz_ratio.unwrap() < 0.01);
+        assert!(ch.anomalies.is_empty());
 
-        // 2. Pure 60 Hz mains interference -> ~100% 60Hz ratio -> FAIL
+        // 2. Pure 60 Hz mains interference -> ~100% 60Hz ratio -> FAIL with Mains60Hz segment
         let mut noisy_qc = StreamingQc::new(&header);
         for rec in 0..5 {
             let mut buf = Vec::with_capacity(fs * 2);
@@ -461,6 +642,10 @@ mod tests {
         assert_eq!(ch.status, QcStatus::Fail);
         assert!(ch.mains_60hz_ratio.unwrap() > 0.95);
         assert!(ch.mains_50hz_ratio.unwrap() < 0.01);
+        assert_eq!(ch.anomalies.len(), 1);
+        assert_eq!(ch.anomalies[0].kind, QcAnomalyKind::Mains60Hz);
+        assert_eq!(ch.anomalies[0].start_sec, 0.0);
+        assert_eq!(ch.anomalies[0].end_sec, 5.0);
     }
 
     #[test]
@@ -507,5 +692,52 @@ mod tests {
         }
         let relaxed_rep = relaxed_qc.finish();
         assert_eq!(relaxed_rep.channels[0].status, QcStatus::Pass);
+    }
+
+    #[test]
+    fn test_demo_psg_locates_exact_flatline_clipping_and_mains_segments() {
+        let raw = generate_demo_psg();
+        let report = inspect_stream(Cursor::new(&raw), &[]).unwrap();
+
+        let f3 = report
+            .qc
+            .channels
+            .iter()
+            .find(|c| c.label == "EEG F3-M2")
+            .unwrap();
+        let flat = f3
+            .anomalies
+            .iter()
+            .find(|a| a.kind == QcAnomalyKind::Flatline)
+            .expect("expected flatline segment on F3-M2");
+        assert!((flat.start_sec - 18.0).abs() < 1e-6);
+        assert!((flat.end_sec - 30.0).abs() < 1e-6);
+        assert_eq!(flat.severity, QcStatus::Fail);
+
+        let ecg = report
+            .qc
+            .channels
+            .iter()
+            .find(|c| c.label == "ECG")
+            .unwrap();
+        let clip = ecg
+            .anomalies
+            .iter()
+            .find(|a| a.kind == QcAnomalyKind::Clipping)
+            .expect("expected clipping segment on ECG");
+        assert!((clip.start_sec - 40.0).abs() < 1e-6);
+        assert!((clip.end_sec - 44.0).abs() < 1e-6);
+        assert_eq!(clip.severity, QcStatus::Fail);
+
+        let c3 = report
+            .qc
+            .channels
+            .iter()
+            .find(|c| c.label == "EEG C3-M2")
+            .unwrap();
+        assert!(c3
+            .anomalies
+            .iter()
+            .any(|a| a.kind == QcAnomalyKind::Mains60Hz));
     }
 }
