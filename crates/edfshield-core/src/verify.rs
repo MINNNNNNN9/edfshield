@@ -6,13 +6,15 @@ use serde::{Deserialize, Serialize};
 use crate::deid::{read_exact_or_eof, HashingReader, HeaderSummary};
 use crate::error::{EdfError, Result};
 use crate::header::EdfHeader;
-use crate::pii::PiiScanner;
+use crate::pii::{CustomRegexRule, PiiScanner};
 use crate::tal::process_tal_slot;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VerifyConfig {
     #[serde(default)]
     pub extra_terms: Vec<String>,
+    #[serde(default)]
+    pub custom_regexes: Vec<CustomRegexRule>,
     #[serde(default)]
     pub expected_sha256: Option<String>,
     #[serde(default)]
@@ -71,7 +73,7 @@ pub struct AuditCsvEntry {
 pub fn verify_stream<R: Read>(reader: R, config: &VerifyConfig) -> Result<VerifyReport> {
     let mut hreader = HashingReader::new(reader);
     let header = EdfHeader::read_from(&mut hreader)?;
-    let scanner = PiiScanner::new(&config.extra_terms);
+    let scanner = PiiScanner::with_rules(&config.extra_terms, &config.custom_regexes)?;
 
     let mut issues: Vec<VerifyIssue> = Vec::new();
     verify_header(&header, config, &scanner, &mut issues);
@@ -394,6 +396,7 @@ mod tests {
             expected_sha256: Some(parsed[0].output_sha256.clone()),
             expected_subject_code: Some(parsed[0].subject_code.clone()),
             allow_non_zero_start_time: false,
+            ..Default::default()
         };
         let report = verify_stream(Cursor::new(&clean), &verify_cfg).unwrap();
         assert!(
@@ -423,6 +426,7 @@ mod tests {
             expected_sha256: Some("0000000000000000".into()),
             expected_subject_code: Some("TW-SLEEP-999".into()),
             allow_non_zero_start_time: false,
+            ..Default::default()
         };
         let report = verify_stream(Cursor::new(&clean), &verify_cfg).unwrap();
         assert!(!report.passed);
@@ -445,9 +449,50 @@ mod tests {
             expected_sha256: Some(report.sha256.clone()),
             expected_subject_code: Some("TW-SLEEP-001".into()),
             allow_non_zero_start_time: true,
+            ..Default::default()
         };
         let relaxed = verify_stream(Cursor::new(&clean), &relaxed_cfg).unwrap();
         assert!(relaxed.passed, "unexpected issues: {:?}", relaxed.issues);
+    }
+
+    #[test]
+    fn test_verify_catches_custom_regex_residual() {
+        let raw = generate_demo_psg();
+        let base_deid = DeidConfig {
+            subject_code: "TW-SLEEP-001".into(),
+            extra_terms: vec!["陳小明".into()],
+            ..Default::default()
+        };
+        let mut clean_without_rule = Vec::new();
+        deidentify_stream(Cursor::new(&raw), &mut clean_without_rule, &base_deid).unwrap();
+
+        let custom_rule = CustomRegexRule {
+            name: "lights_off_tag".into(),
+            pattern: r"Lights Off".into(),
+        };
+
+        // Verify with custom regex must catch residual match in TAL
+        let strict_verify = VerifyConfig {
+            extra_terms: vec!["陳小明".into()],
+            custom_regexes: vec![custom_rule.clone()],
+            ..Default::default()
+        };
+        let failed = verify_stream(Cursor::new(&clean_without_rule), &strict_verify).unwrap();
+        assert!(!failed.passed);
+        assert!(failed
+            .issues
+            .iter()
+            .any(|i| i.kind == VerifyIssueKind::TalPiiResidual));
+
+        // De-identify with the same custom regex -> verify must now pass
+        let mut clean_with_rule = Vec::new();
+        let rule_deid = DeidConfig {
+            custom_regexes: vec![custom_rule],
+            ..base_deid
+        };
+        deidentify_stream(Cursor::new(&raw), &mut clean_with_rule, &rule_deid).unwrap();
+        let passed = verify_stream(Cursor::new(&clean_with_rule), &strict_verify).unwrap();
+        assert!(passed.passed, "unexpected issues: {:?}", passed.issues);
     }
 
     #[test]
