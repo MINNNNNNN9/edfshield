@@ -5,11 +5,11 @@ use crate::tal::encode_tal_slot;
 
 /// Generate a realistic 60-second synthetic PSG EDF+ file containing:
 /// - Mock Taiwan clinical PII in header & EDF+ Annotations (TAL)
-/// - `EEG F3-M2` with a 12-second flatline segment (electrode detachment -> QC FAIL)
-/// - `EEG C3-M2` clean alpha/theta EEG
-/// - `ECG` with synthetic QRS complexes + 4-second saturation clipping (QC FAIL)
-/// - `EOG LOC-M2` slow eye movements
-/// - `SpO2` oxygen saturation trace (~97%)
+/// - `EEG F3-M2` (200 Hz) with a 12-second flatline segment (electrode detachment -> QC FAIL)
+/// - `EEG C3-M2` (200 Hz) with moderate 60 Hz mains interference (QC WARN)
+/// - `ECG` (200 Hz) with synthetic QRS complexes + 4-second saturation clipping (QC FAIL)
+/// - `EOG LOC-M2` (50 Hz) slow eye movements (QC PASS)
+/// - `SpO2` (10 Hz) oxygen saturation trace (~97%, QC PASS)
 /// - `EDF Annotations` TAL channel with timekeeping + clinical notes
 pub fn generate_demo_psg() -> Vec<u8> {
     let num_records: usize = 60;
@@ -25,8 +25,8 @@ pub fn generate_demo_psg() -> Vec<u8> {
             physical_max: 500.0,
             digital_min: -32768,
             digital_max: 32767,
-            prefiltering: "HP:0.3Hz LP:35Hz".into(),
-            samples_per_record: 100,
+            prefiltering: "HP:0.3Hz LP:70Hz".into(),
+            samples_per_record: 200,
             reserved: String::new(),
         },
         SignalHeader {
@@ -37,8 +37,8 @@ pub fn generate_demo_psg() -> Vec<u8> {
             physical_max: 500.0,
             digital_min: -32768,
             digital_max: 32767,
-            prefiltering: "HP:0.3Hz LP:35Hz".into(),
-            samples_per_record: 100,
+            prefiltering: "HP:0.3Hz LP:70Hz".into(),
+            samples_per_record: 200,
             reserved: String::new(),
         },
         SignalHeader {
@@ -50,7 +50,7 @@ pub fn generate_demo_psg() -> Vec<u8> {
             digital_min: -32768,
             digital_max: 32767,
             prefiltering: "HP:0.5Hz LP:70Hz".into(),
-            samples_per_record: 100,
+            samples_per_record: 200,
             reserved: String::new(),
         },
         SignalHeader {
@@ -110,9 +110,9 @@ pub fn generate_demo_psg() -> Vec<u8> {
     for rec in 0..num_records {
         let t0 = rec as f64 * record_duration;
 
-        // 1. EEG F3-M2 (100 Hz): 12s flatline artifact at 18..30s
-        for i in 0..100 {
-            let t = t0 + i as f64 / 100.0;
+        // 1. EEG F3-M2 (200 Hz): 12s flatline artifact at 18..30s
+        for i in 0..200 {
+            let t = t0 + i as f64 / 200.0;
             let sample = if (18..30).contains(&rec) {
                 0i16
             } else {
@@ -122,17 +122,19 @@ pub fn generate_demo_psg() -> Vec<u8> {
             out.extend_from_slice(&sample.to_le_bytes());
         }
 
-        // 2. EEG C3-M2 (100 Hz): clean alpha + spindle bursts
-        for i in 0..100 {
-            let t = t0 + i as f64 / 100.0;
-            let uv = 28.0 * (2.0 * PI * 9.5 * t).sin() + 12.0 * (2.0 * PI * 13.0 * t).sin();
+        // 2. EEG C3-M2 (200 Hz): alpha + spindle + moderate 60 Hz mains hum (~22% power -> QC WARN)
+        for i in 0..200 {
+            let t = t0 + i as f64 / 200.0;
+            let uv = 28.0 * (2.0 * PI * 9.5 * t).sin()
+                + 12.0 * (2.0 * PI * 13.0 * t).sin()
+                + 16.0 * (2.0 * PI * 60.0 * t).sin();
             let sample = phys_to_dig(uv, -500.0, 500.0, -32768, 32767);
             out.extend_from_slice(&sample.to_le_bytes());
         }
 
-        // 3. ECG (100 Hz): 66 bpm QRS + 4s clipping saturation at 40..44s
-        for i in 0..100 {
-            let t = t0 + i as f64 / 100.0;
+        // 3. ECG (200 Hz): 66 bpm QRS + 4s clipping saturation at 40..44s
+        for i in 0..200 {
+            let t = t0 + i as f64 / 200.0;
             let sample = if (40..44).contains(&rec) {
                 32767i16
             } else {

@@ -8,7 +8,7 @@ use crate::date::CivilDate;
 use crate::error::{EdfError, Result};
 use crate::header::EdfHeader;
 use crate::pii::PiiScanner;
-use crate::qc::{SignalQcReport, StreamingQc};
+use crate::qc::{QcThresholds, SignalQcReport, StreamingQc};
 use crate::tal::{process_tal_slot, TalFinding};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,6 +20,8 @@ pub struct DeidConfig {
     pub date_shift_days: Option<i64>,
     #[serde(default)]
     pub keep_start_time: bool,
+    #[serde(default)]
+    pub qc_thresholds: QcThresholds,
 }
 
 impl Default for DeidConfig {
@@ -29,6 +31,7 @@ impl Default for DeidConfig {
             extra_terms: Vec::new(),
             date_shift_days: None,
             keep_start_time: false,
+            qc_thresholds: QcThresholds::default(),
         }
     }
 }
@@ -170,6 +173,15 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 /// Inspect an EDF/EDF+ stream in a single streaming pass (O(single record) RAM).
 pub fn inspect_stream<R: Read>(reader: R, extra_terms: &[String]) -> Result<InspectReport> {
+    inspect_stream_with_thresholds(reader, extra_terms, QcThresholds::default())
+}
+
+/// Inspect an EDF/EDF+ stream with custom Signal QC thresholds.
+pub fn inspect_stream_with_thresholds<R: Read>(
+    reader: R,
+    extra_terms: &[String],
+    thresholds: QcThresholds,
+) -> Result<InspectReport> {
     let mut hreader = HashingReader::new(reader);
     let header = EdfHeader::read_from(&mut hreader)?;
     let header_terms = header.extract_header_pii_terms();
@@ -180,7 +192,7 @@ pub fn inspect_stream<R: Read>(reader: R, extra_terms: &[String]) -> Result<Insp
 
     let record_size = header.record_byte_size();
     let mut record_buf = vec![0u8; record_size];
-    let mut qc = StreamingQc::new(&header);
+    let mut qc = StreamingQc::with_thresholds(&header, thresholds);
     let mut tal_findings = Vec::new();
     let mut tal_by_cat: BTreeMap<String, usize> = BTreeMap::new();
 
@@ -248,7 +260,7 @@ pub fn deidentify_stream<R: Read, W: Write>(
 
     let record_size = orig_header.record_byte_size();
     let mut record_buf = vec![0u8; record_size];
-    let mut qc = StreamingQc::new(&orig_header);
+    let mut qc = StreamingQc::with_thresholds(&orig_header, config.qc_thresholds);
 
     let mut tal_by_cat: BTreeMap<String, usize> = BTreeMap::new();
     let mut tal_findings_total = 0usize;

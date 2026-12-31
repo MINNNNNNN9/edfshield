@@ -137,6 +137,7 @@ function runDeid() {
 }
 
 function renderQcTable(qc) {
+  const fmtPct = (v) => (v == null ? "N/A" : `${(v * 100).toFixed(1)}%`);
   const rows = qc.channels
     .map(
       (c) => `<tr>
@@ -144,6 +145,7 @@ function renderQcTable(qc) {
         <td>${c.sample_rate_hz.toFixed(1)} Hz</td>
         <td>${(c.flatline_ratio * 100).toFixed(2)}%</td>
         <td>${(c.clipping_ratio * 100).toFixed(2)}%</td>
+        <td>${fmtPct(c.mains_50hz_ratio)} / ${fmtPct(c.mains_60hz_ratio)}</td>
         <td><span class="badge ${c.status}">${c.status}</span></td>
       </tr>`
     )
@@ -151,7 +153,7 @@ function renderQcTable(qc) {
   $("qc-table").innerHTML = `
     <p>Overall: <span class="badge ${qc.overall_status}">${qc.overall_status}</span> (${qc.duration_seconds.toFixed(1)}s)</p>
     <table>
-      <thead><tr><th>Channel</th><th>Rate</th><th>Flatline</th><th>Clipping</th><th>QC</th></tr></thead>
+      <thead><tr><th>Channel</th><th>Rate</th><th>Flatline</th><th>Clipping</th><th>50/60Hz</th><th>QC</th></tr></thead>
       <tbody>${rows}</tbody>
     </table>`;
 }

@@ -374,6 +374,7 @@ mod tests {
             extra_terms: vec!["陳小明".into()],
             date_shift_days: Some(-365),
             keep_start_time: false,
+            ..Default::default()
         };
         let mut clean = Vec::new();
         let deid_report = deidentify_stream(Cursor::new(&raw), &mut clean, &deid_cfg).unwrap();
@@ -412,6 +413,7 @@ mod tests {
             extra_terms: vec!["陳小明".into()],
             date_shift_days: None,
             keep_start_time: true,
+            ..Default::default()
         };
         let mut clean = Vec::new();
         deidentify_stream(Cursor::new(&raw), &mut clean, &deid_cfg).unwrap();
