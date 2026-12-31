@@ -9,11 +9,11 @@ use std::thread;
 
 use clap::{Parser, Subcommand};
 use edfshield_core::{
-    deidentify_stream, find_mapping_for_path, format_anomaly_summary, format_audit_csv,
-    generate_demo_psg, inspect_stream_with_options, parse_audit_csv, parse_batch_mapping_csv,
-    render_deid_report_html, render_inspect_report_html, verify_stream, AuditCsvEntry,
-    CustomRegexRule, DeidConfig, DeidReport, FileFormat, PiiRulesConfig, QcStatus, QcThresholds,
-    VerifyConfig, VerifyReport,
+    bids_data_file_path, deidentify_stream, find_mapping_for_path, format_anomaly_summary,
+    format_audit_csv, generate_demo_psg, inspect_stream_with_options, parse_audit_csv,
+    parse_batch_mapping_csv, render_deid_report_html, render_inspect_report_html, verify_stream,
+    write_bids_sidecars, AuditCsvEntry, CustomRegexRule, DeidConfig, DeidReport, FileFormat,
+    PiiRulesConfig, QcStatus, QcThresholds, VerifyConfig, VerifyReport,
 };
 
 #[derive(Parser)]
@@ -62,7 +62,7 @@ enum Commands {
     Deid {
         input: PathBuf,
         #[arg(short, long)]
-        output: PathBuf,
+        output: Option<PathBuf>,
         #[arg(long, default_value = "SUBJ-001")]
         subject_code: String,
         #[arg(long, value_delimiter = ',')]
@@ -73,8 +73,21 @@ enum Commands {
         mapping_csv: Option<PathBuf>,
         #[arg(long, allow_hyphen_values = true)]
         date_shift: Option<i64>,
+        /// Secret study seed for deterministic per-subject date shifting (-30 to -3650 days)
+        #[arg(long)]
+        date_shift_seed: Option<String>,
         #[arg(long)]
         keep_start_time: bool,
+        /// Scrub sensitive metadata in signal transducer/prefiltering/reserved fields
+        #[arg(long)]
+        scrub_signal_headers: bool,
+        /// Export de-identified file(s) and BIDS EEG sidecars into this BIDS root directory
+        #[arg(long)]
+        bids_out: Option<PathBuf>,
+        #[arg(long, default_value = "sleep")]
+        bids_task: String,
+        #[arg(long)]
+        bids_session: Option<String>,
         #[arg(long)]
         batch: bool,
         #[arg(long)]
@@ -123,6 +136,7 @@ enum Commands {
 struct BatchDeidPlan {
     src_path: PathBuf,
     dst_path: PathBuf,
+    run_opt: Option<usize>,
     config: DeidConfig,
 }
 
@@ -180,7 +194,12 @@ fn main() -> ExitCode {
             pii_rules,
             mapping_csv,
             date_shift,
+            date_shift_seed,
             keep_start_time,
+            scrub_signal_headers,
+            bids_out,
+            bids_task,
+            bids_session,
             batch,
             recursive,
             jobs,
@@ -190,16 +209,25 @@ fn main() -> ExitCode {
             audit_json,
             report_html,
         } => {
+            if output.is_none() && bids_out.is_none() {
+                eprintln!("Error: specify either --output (-o) or --bids-out");
+                return ExitCode::FAILURE;
+            }
             if batch {
                 run_batch_deid(
                     &input,
-                    &output,
+                    output.as_deref(),
                     &subject_code,
                     &extra_terms,
                     pii_rules.as_deref(),
                     mapping_csv.as_deref(),
                     date_shift,
+                    date_shift_seed.as_deref(),
                     keep_start_time,
+                    scrub_signal_headers,
+                    bids_out.as_deref(),
+                    &bids_task,
+                    bids_session.as_deref(),
                     recursive,
                     jobs,
                     dry_run,
@@ -218,10 +246,15 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
                 if dry_run {
+                    let target_display = output
+                        .as_deref()
+                        .or(bids_out.as_deref())
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
                     println!(
                         "[DRY-RUN] {} -> {} (code={}, date_shift={:?})",
                         input.display(),
-                        output.display(),
+                        target_display,
                         subject_code,
                         date_shift
                     );
@@ -229,12 +262,17 @@ fn main() -> ExitCode {
                 }
                 run_single_deid(
                     &input,
-                    &output,
+                    output.as_deref(),
                     &subject_code,
                     &extra_terms,
                     pii_rules.as_deref(),
                     date_shift,
+                    date_shift_seed.as_deref(),
                     keep_start_time,
+                    scrub_signal_headers,
+                    bids_out.as_deref(),
+                    &bids_task,
+                    bids_session.as_deref(),
                     audit_csv.as_deref(),
                     audit_json.as_deref(),
                     report_html.as_deref(),
@@ -448,6 +486,21 @@ fn run_inspect(
     for (cat, count) in &report.tal_findings_by_category {
         println!("  - {cat}: {count}");
     }
+    if !report.signal_header_findings.is_empty() {
+        println!(
+            "Signal Header PII findings: {}",
+            report.signal_header_findings.len()
+        );
+        for f in &report.signal_header_findings {
+            println!(
+                "  - [ch#{} {}] {}: {}",
+                f.signal_index,
+                f.channel_label,
+                f.field,
+                f.categories.join(", ")
+            );
+        }
+    }
 
     println!(
         "\n--- Signal QC Summary (Overall: {}) ---",
@@ -485,20 +538,50 @@ fn run_inspect(
     Ok(())
 }
 
+fn detect_format_from_path(path: &Path) -> FileFormat {
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bdf"))
+    {
+        FileFormat::Bdf
+    } else {
+        FileFormat::Edf
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_single_deid(
     input: &Path,
-    output: &Path,
+    output: Option<&Path>,
     subject_code: &str,
     extra_terms: &[String],
     pii_rules: Option<&Path>,
     date_shift: Option<i64>,
+    date_shift_seed: Option<&str>,
     keep_start_time: bool,
+    scrub_signal_headers: bool,
+    bids_out: Option<&Path>,
+    bids_task: &str,
+    bids_session: Option<&str>,
     audit_csv: Option<&Path>,
     audit_json: Option<&Path>,
     report_html: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+    let target_output: PathBuf = match (output, bids_out) {
+        (Some(out), _) => out.to_path_buf(),
+        (None, Some(bids_root)) => bids_data_file_path(
+            bids_root,
+            subject_code,
+            bids_session,
+            bids_task,
+            None,
+            detect_format_from_path(input),
+        ),
+        (None, None) => return Err("either --output (-o) or --bids-out must be specified".into()),
+    };
+
+    if let Some(parent) = target_output.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
 
@@ -508,15 +591,21 @@ fn run_single_deid(
         extra_terms: merged_terms,
         custom_regexes,
         date_shift_days: date_shift,
+        date_shift_seed: date_shift_seed.map(str::to_string),
         keep_start_time,
+        scrub_signal_headers,
         ..Default::default()
     };
 
     let reader = BufReader::new(File::open(input)?);
-    let writer = BufWriter::new(File::create(output)?);
+    let writer = BufWriter::new(File::create(&target_output)?);
     let report = deidentify_stream(reader, writer, &cfg)?;
 
-    println!("De-identified: {} -> {}", input.display(), output.display());
+    println!(
+        "De-identified: {} -> {}",
+        input.display(),
+        target_output.display()
+    );
     println!("  Subject Code    : {}", report.subject_code);
     println!(
         "  Start Date      : {} -> {}",
@@ -526,6 +615,12 @@ fn run_single_deid(
         "  TAL Redactions  : {} ({} records modified, {} equal-byte fallbacks)",
         report.tal_findings_total, report.tal_records_modified, report.tal_fallback_count
     );
+    if report.signal_headers_scrubbed > 0 {
+        println!(
+            "  Signal Headers  : {} fields scrubbed",
+            report.signal_headers_scrubbed
+        );
+    }
     println!(
         "  Byte Invariance : {} == {} bytes",
         report.input_bytes, report.output_bytes
@@ -537,9 +632,31 @@ fn run_single_deid(
     println!("  Input SHA-256   : {}", report.input_sha256);
     println!("  Output SHA-256  : {}", report.output_sha256);
 
+    if let Some(bids_root) = bids_out {
+        let bids_data_path = bids_data_file_path(
+            bids_root,
+            &report.subject_code,
+            bids_session,
+            bids_task,
+            None,
+            report.scrubbed_header.format,
+        );
+        if target_output != bids_data_path {
+            if let Some(parent) = bids_data_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&target_output, &bids_data_path)?;
+        }
+        let bids_paths = write_bids_sidecars(bids_root, &bids_data_path, bids_task, &report.qc)?;
+        println!("  BIDS Export     : {}", bids_paths.data_file.display());
+    }
+
     let row = (
         input.display().to_string(),
-        output.display().to_string(),
+        target_output.display().to_string(),
         report.clone(),
     );
     if let Some(csv_path) = audit_csv {
@@ -570,13 +687,18 @@ fn run_single_deid(
 #[allow(clippy::too_many_arguments)]
 fn run_batch_deid(
     input_dir: &Path,
-    output_dir: &Path,
+    output_dir: Option<&Path>,
     subject_prefix: &str,
     extra_terms: &[String],
     pii_rules: Option<&Path>,
     mapping_csv: Option<&Path>,
     date_shift: Option<i64>,
+    date_shift_seed: Option<&str>,
     keep_start_time: bool,
+    scrub_signal_headers: bool,
+    bids_out: Option<&Path>,
+    bids_task: &str,
+    bids_session: Option<&str>,
     recursive: bool,
     jobs: Option<usize>,
     dry_run: bool,
@@ -587,6 +709,9 @@ fn run_batch_deid(
 ) -> Result<bool, Box<dyn std::error::Error>> {
     if !input_dir.is_dir() {
         return Err(format!("batch input is not a directory: {}", input_dir.display()).into());
+    }
+    if output_dir.is_none() && bids_out.is_none() {
+        return Err("either --output (-o) or --bids-out must be specified".into());
     }
 
     let (base_terms, custom_regexes) = load_pii_rules(extra_terms, pii_rules)?;
@@ -633,48 +758,63 @@ fn run_batch_deid(
         file_terms.sort();
         file_terms.dedup();
 
-        let out_ext = if src_path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("bdf"))
-        {
-            "bdf"
-        } else {
-            "edf"
+        let fmt = detect_format_from_path(src_path);
+        let out_ext = match fmt {
+            FileFormat::Bdf => "bdf",
+            FileFormat::Edf => "edf",
         };
 
-        let target_dir = if recursive {
-            let rel_parent = src_path
-                .strip_prefix(input_dir)
-                .ok()
-                .and_then(|rel| rel.parent())
-                .unwrap_or_else(|| Path::new(""));
-            output_dir.join(rel_parent)
-        } else {
-            output_dir.to_path_buf()
+        let (dst_path, run_opt) = match (output_dir, bids_out) {
+            (Some(out_dir), _) => {
+                let target_dir = if recursive {
+                    let rel_parent = src_path
+                        .strip_prefix(input_dir)
+                        .ok()
+                        .and_then(|rel| rel.parent())
+                        .unwrap_or_else(|| Path::new(""));
+                    out_dir.join(rel_parent)
+                } else {
+                    out_dir.to_path_buf()
+                };
+                // Avoid clobbering output files when multiple longitudinal visits share the same subject_code
+                let count = dst_counts
+                    .entry((target_dir.clone(), code.clone()))
+                    .or_insert(0);
+                *count += 1;
+                let run_opt = if *count == 1 { None } else { Some(*count) };
+                let out_filename = if *count == 1 {
+                    format!("{code}.{out_ext}")
+                } else {
+                    format!("{code}_{count}.{out_ext}")
+                };
+                (target_dir.join(out_filename), run_opt)
+            }
+            (None, Some(bids_root)) => {
+                let count = dst_counts
+                    .entry((bids_root.to_path_buf(), code.clone()))
+                    .or_insert(0);
+                *count += 1;
+                let run_opt = if *count == 1 { None } else { Some(*count) };
+                (
+                    bids_data_file_path(bids_root, &code, bids_session, bids_task, run_opt, fmt),
+                    run_opt,
+                )
+            }
+            (None, None) => unreachable!(),
         };
-
-        // Avoid clobbering output files when multiple longitudinal visits share the same subject_code
-        let count = dst_counts
-            .entry((target_dir.clone(), code.clone()))
-            .or_insert(0);
-        *count += 1;
-        let out_filename = if *count == 1 {
-            format!("{code}.{out_ext}")
-        } else {
-            format!("{code}_{count}.{out_ext}")
-        };
-        let dst_path = target_dir.join(out_filename);
 
         plans.push(BatchDeidPlan {
             src_path: src_path.clone(),
             dst_path,
+            run_opt,
             config: DeidConfig {
                 subject_code: code,
                 extra_terms: file_terms,
                 custom_regexes: custom_regexes.clone(),
                 date_shift_days: effective_shift,
+                date_shift_seed: date_shift_seed.map(str::to_string),
                 keep_start_time,
+                scrub_signal_headers,
                 ..Default::default()
             },
         });
@@ -702,9 +842,14 @@ fn run_batch_deid(
     }
 
     // Ensure all destination directories exist up-front before parallel workers write files
-    fs::create_dir_all(output_dir)?;
+    if let Some(dir) = output_dir {
+        fs::create_dir_all(dir)?;
+    }
+    if let Some(bids_root) = bids_out {
+        fs::create_dir_all(bids_root)?;
+    }
     for plan in &plans {
-        if let Some(parent) = plan.dst_path.parent() {
+        if let Some(parent) = plan.dst_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
     }
@@ -730,6 +875,26 @@ fn run_batch_deid(
     for (idx, (plan, outcome)) in plans.iter().zip(outcomes).enumerate() {
         match outcome {
             Ok(report) => {
+                if let Some(bids_root) = bids_out {
+                    let bids_data_path = bids_data_file_path(
+                        bids_root,
+                        &report.subject_code,
+                        bids_session,
+                        bids_task,
+                        plan.run_opt,
+                        report.scrubbed_header.format,
+                    );
+                    if plan.dst_path != bids_data_path {
+                        if let Some(parent) = bids_data_path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                        {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::copy(&plan.dst_path, &bids_data_path)?;
+                    }
+                    write_bids_sidecars(bids_root, &bids_data_path, bids_task, &report.qc)?;
+                }
                 println!(
                     "[{}/{}] {} -> {} (code={}, TAL redactions={}, QC={})",
                     idx + 1,
