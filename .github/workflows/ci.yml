@@ -27,3 +27,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Check WASM target
         run: cargo check -p edfshield-wasm --target wasm32-unknown-unknown
+      - uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: "v0.13.1"
+      - name: Build WASM bundle
+        run: ./scripts/build-web.sh
